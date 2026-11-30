@@ -64,7 +64,7 @@ def get_llm_client(
                 "Vertex AI LLM call refused: project has `cloud_index_allowed: false` in projects.yaml."
             )
         return VertexLlmClient()
-    if choice == "gemini_api":
+    if choice in ("gemini_api", "local"):
         if not cloud_allowed:
             return None
         client = GeminiApiLlmClient()
@@ -90,10 +90,11 @@ def get_embedding_client(
                 "Vertex AI embedding call refused: project has `cloud_index_allowed: false` in projects.yaml."
             )
         return VertexEmbeddingClient()
-    if choice == "gemini_api":
+    if choice in ("gemini_api", "local"):
         if not cloud_allowed:
             return _LocalOnlyFallbackEmbeddingClient()
-        return GeminiApiEmbeddingClient()
+        client = GeminiApiEmbeddingClient()
+        return client if client.is_configured() else _LocalOnlyFallbackEmbeddingClient()
 
     # auto mode: prefer Vertex AI via ADC when configured, else Gemini Developer API key (with local fallback)
     if cloud_allowed and get_gcp_project_id():

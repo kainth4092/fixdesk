@@ -265,11 +265,19 @@ def agent_node(state: AgentState) -> Dict[str, Any]:
                         raw = query_sales(fn_args.get("sql_query", ""))
                         tool_results.append({"tool": "query_sales", "output": raw})
                         if raw.get("status") == "SUCCESS":
-                            sources.append({
+                            src_entry = {
                                 "type": "sql",
                                 "query": raw.get("query_executed"),
-                                "row_count": raw.get("row_count")
-                            })
+                                "row_count": raw.get("row_count"),
+                                "results": (raw.get("data") or [])[:20],
+                            }
+                            if raw.get("job_id"):
+                                src_entry["job_id"] = raw.get("job_id")
+                            if raw.get("dry_run_bytes") is not None:
+                                src_entry["dry_run_bytes"] = raw.get("dry_run_bytes")
+                            if raw.get("backend"):
+                                src_entry["backend"] = raw.get("backend")
+                            sources.append(src_entry)
                     elif canonical_name == "search_docs":
                         raw = search_docs(fn_args.get("query", query), top_k=fn_args.get("top_k", 3))
                         tool_results.append({"tool": "search_docs", "output": raw})
@@ -297,11 +305,19 @@ def agent_node(state: AgentState) -> Dict[str, Any]:
             res = execute_sql_for_query(query)
             tool_results.append({"tool": "query_sales", "output": res})
             if res.get("status") == "SUCCESS":
-                sources.append({
+                src_entry = {
                     "type": "sql",
                     "query": res.get("query_executed"),
-                    "row_count": res.get("row_count")
-                })
+                    "row_count": res.get("row_count"),
+                    "results": (res.get("data") or [])[:20],
+                }
+                if res.get("job_id"):
+                    src_entry["job_id"] = res.get("job_id")
+                if res.get("dry_run_bytes") is not None:
+                    src_entry["dry_run_bytes"] = res.get("dry_run_bytes")
+                if res.get("backend"):
+                    src_entry["backend"] = res.get("backend")
+                sources.append(src_entry)
                 
         if route in ("docs", "both"):
             tools_called.append("search_docs")

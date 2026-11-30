@@ -48,12 +48,12 @@ def get_file_store_backend(override: Optional[str] = None) -> str:
 
 def get_llm_backend(override: Optional[str] = None) -> str:
     val = (override or _env_lower("LLM_BACKEND", "auto")).strip().lower()
-    return val if val in ("auto", "vertexai", "gemini_api") else "auto"
+    return val if val in ("auto", "vertexai", "gemini_api", "local") else "auto"
 
 
 def get_embedding_backend(override: Optional[str] = None) -> str:
     val = (override or _env_lower("EMBEDDING_BACKEND", "auto")).strip().lower()
-    return val if val in ("auto", "vertexai", "gemini_api") else "auto"
+    return val if val in ("auto", "vertexai", "gemini_api", "local") else "auto"
 
 
 def get_document_rag_backend(override: Optional[str] = None) -> str:

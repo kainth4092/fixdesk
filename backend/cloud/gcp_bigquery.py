@@ -144,6 +144,7 @@ class BigQuerySalesStore(SalesStore):
         rows = [_json_safe_row(r) for r in job.result()]
         return {
             "rows": rows,
+            "job_id": getattr(job, "job_id", None),
             "dry_run_bytes": bytes_est,
             "bytes_billed": int(getattr(job, "total_bytes_billed", bytes_est) or 0),
         }
@@ -163,6 +164,7 @@ class BigQuerySalesStore(SalesStore):
                 "query_executed": bq_sql,
                 "row_count": len(rows),
                 "data": rows,
+                "job_id": res.get("job_id"),
                 "dry_run_bytes": res["dry_run_bytes"],
                 "bytes_billed": res["bytes_billed"],
                 "backend": "gcp",
@@ -428,6 +430,8 @@ class BigQuerySalesStore(SalesStore):
             return {
                 "rows_affected": int(getattr(dml_job, "num_dml_affected_rows", 0) or 0),
                 "sql_executed": applied_sql,
+                "job_id": getattr(dml_job, "job_id", None),
+                "dry_run_bytes": int(getattr(dml_job, "total_bytes_processed", 0) or 0),
                 "sandbox_mode_fallback": False,
                 "execution_mode": "dml_update",
                 "fallback_note": None,
@@ -452,14 +456,32 @@ class BigQuerySalesStore(SalesStore):
             )
             affected = int(count_res["rows"][0]["affected"]) if count_res["rows"] else 0
 
+            default_ds = f"{project}.{target_dataset}"
+            ctas_dry_cfg = bigquery.QueryJobConfig(
+                dry_run=True,
+                use_query_cache=False,
+                default_dataset=default_ds,
+            )
+            ctas_dry_job = client.query(ctas_sql, job_config=ctas_dry_cfg)
+            ctas_dry_bytes = int(getattr(ctas_dry_job, "total_bytes_processed", 0) or 0)
+            if ctas_dry_bytes > self.max_bytes_billed:
+                raise ValueError(
+                    f"Security/cost violation: BigQuery CTAS dry-run estimated {ctas_dry_bytes} bytes, "
+                    f"which exceeds BQ_MAX_BYTES_BILLED ({self.max_bytes_billed} bytes)."
+                )
+
             ctas_cfg = bigquery.QueryJobConfig(
                 maximum_bytes_billed=self.max_bytes_billed,
-                default_dataset=f"{project}.{target_dataset}",
+                default_dataset=default_ds,
             )
-            client.query(ctas_sql, job_config=ctas_cfg).result()
+            ctas_job = client.query(ctas_sql, job_config=ctas_cfg)
+            ctas_job.result()
             return {
                 "rows_affected": affected,
                 "sql_executed": ctas_sql,
+                "job_id": getattr(ctas_job, "job_id", None),
+                "count_job_id": count_res.get("job_id"),
+                "dry_run_bytes": ctas_dry_bytes + int(count_res.get("dry_run_bytes", 0) or 0),
                 "sandbox_mode_fallback": True,
                 "execution_mode": "ctas_sandbox_fallback",
                 "fallback_note": (
@@ -496,6 +518,8 @@ class BigQuerySalesStore(SalesStore):
             sandbox_fallback = False
             execution_mode = "dml_update"
             fallback_note = None
+            patch_job_id = None
+            patch_dry_run_bytes = 0
             if (sql_patch or "").strip():
                 exec_res = self._execute_update_with_sandbox_fallback(
                     sql_patch=sql_patch,
@@ -509,6 +533,8 @@ class BigQuerySalesStore(SalesStore):
                 sandbox_fallback = exec_res["sandbox_mode_fallback"]
                 execution_mode = exec_res["execution_mode"]
                 fallback_note = exec_res["fallback_note"]
+                patch_job_id = exec_res.get("job_id")
+                patch_dry_run_bytes = int(exec_res.get("dry_run_bytes", 0) or 0)
 
             after_res = self._run_cost_guarded_query(
                 f"SELECT COUNT(*) AS total FROM `{sandbox_table}`",
@@ -532,6 +558,10 @@ class BigQuerySalesStore(SalesStore):
                 "after_counts": after_counts,
                 "sample_diff": sample_res["rows"],
                 "sql_applied_to_sandbox": applied_sql,
+                "job_id": patch_job_id or after_res.get("job_id"),
+                "dry_run_bytes": patch_dry_run_bytes
+                + int(before_res.get("dry_run_bytes", 0) or 0)
+                + int(after_res.get("dry_run_bytes", 0) or 0),
                 "sandbox_mode_fallback": sandbox_fallback,
                 "execution_mode": execution_mode,
             }
@@ -572,6 +602,11 @@ class BigQuerySalesStore(SalesStore):
             "after_counts": after_counts,
             "rows_affected": exec_res["rows_affected"],
             "target_table": f"{self.dataset}.sales",
+            "sql_executed": exec_res.get("sql_executed"),
+            "job_id": exec_res.get("job_id"),
+            "dry_run_bytes": int(exec_res.get("dry_run_bytes", 0) or 0)
+            + int(before_res.get("dry_run_bytes", 0) or 0)
+            + int(after_res.get("dry_run_bytes", 0) or 0),
             "sandbox_mode_fallback": exec_res["sandbox_mode_fallback"],
             "execution_mode": exec_res["execution_mode"],
         }
@@ -602,6 +637,7 @@ class BigQuerySalesStore(SalesStore):
             autodetect=True,
         )
 
+        load_job_ids: List[str] = []
         if parquet_uri_or_path.startswith("gs://"):
             source_uri = parquet_uri_or_path
             leaf = source_uri.rstrip("/").rsplit("/", 1)[-1]
@@ -609,6 +645,8 @@ class BigQuerySalesStore(SalesStore):
                 source_uri = f"{source_uri.rstrip('/')}/*.parquet"
             load_job = client.load_table_from_uri(source_uri, prod_table, job_config=load_cfg)
             load_job.result()
+            if getattr(load_job, "job_id", None):
+                load_job_ids.append(load_job.job_id)
         else:
             local_path = Path(parquet_uri_or_path)
             parquet_files = (
@@ -629,13 +667,17 @@ class BigQuerySalesStore(SalesStore):
                     autodetect=True,
                 )
                 with open(pq_file, "rb") as fh:
-                    client.load_table_from_file(fh, prod_table, job_config=part_cfg).result()
+                    part_job = client.load_table_from_file(fh, prod_table, job_config=part_cfg)
+                    part_job.result()
+                    if getattr(part_job, "job_id", None):
+                        load_job_ids.append(part_job.job_id)
 
         # Mirror production sales to BQ_SANDBOX_DATASET
         copy_cfg = bigquery.CopyJobConfig(
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE
         )
-        client.copy_table(prod_table, sandbox_table, job_config=copy_cfg).result()
+        copy_job = client.copy_table(prod_table, sandbox_table, job_config=copy_cfg)
+        copy_job.result()
 
         # Ensure quality_reports & schema_metadata tables exist and insert latest record
         qr_table_id = f"{project}.{self.dataset}.quality_reports"
@@ -659,14 +701,15 @@ class BigQuerySalesStore(SalesStore):
             "report_data": json.dumps(quality_report),
             "created_at": now_iso,
         }
-        client.load_table_from_json(
+        qr_job = client.load_table_from_json(
             [qr_row],
             qr_table_id,
             job_config=bigquery.LoadJobConfig(
                 schema=qr_schema,
                 write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
             ),
-        ).result()
+        )
+        qr_job.result()
 
         sm_table_id = f"{project}.{self.dataset}.schema_metadata"
         sm_schema = [
@@ -688,14 +731,15 @@ class BigQuerySalesStore(SalesStore):
             "columns_info": json.dumps(cols),
             "created_at": now_iso,
         }
-        client.load_table_from_json(
+        sm_job = client.load_table_from_json(
             [sm_row],
             sm_table_id,
             job_config=bigquery.LoadJobConfig(
                 schema=sm_schema,
                 write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
             ),
-        ).result()
+        )
+        sm_job.result()
 
         return {
             "status": "SUCCESS",
@@ -703,6 +747,10 @@ class BigQuerySalesStore(SalesStore):
             "backend": "gcp",
             "table": prod_table,
             "sandbox_table": sandbox_table,
+            "load_job_ids": load_job_ids,
+            "copy_job_id": getattr(copy_job, "job_id", None),
+            "quality_report_job_id": getattr(qr_job, "job_id", None),
+            "schema_metadata_job_id": getattr(sm_job, "job_id", None),
         }
 
     def health_check(self) -> Dict[str, Any]:

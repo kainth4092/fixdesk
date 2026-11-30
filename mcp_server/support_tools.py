@@ -236,6 +236,7 @@ def apply_fix(ticket_id: str, approval_token: str, performed_by: str = "human_op
         after_counts = {}
         rows_affected = 0
         remediation_summary = ""
+        execution_details: Dict[str, Any] = {}
 
         # 2. Execute fix based on type
         if classification == "data_issue":
@@ -249,6 +250,9 @@ def apply_fix(ticket_id: str, approval_token: str, performed_by: str = "human_op
             rows_affected = apply_res.get("rows_affected", 0)
             target_label = apply_res.get("target_table", "sales")
             remediation_summary = f"Standardized {rows_affected} rows in production '{target_label}' table."
+            for key in ("execution_mode", "sandbox_mode_fallback", "fallback_note", "job_id", "dry_run_bytes"):
+                if apply_res.get(key) is not None:
+                    execution_details[key] = apply_res.get(key)
 
         elif classification == "code_bug":
             # Apply unified patch to demo_target/discount_calculator.py
@@ -284,6 +288,11 @@ def apply_fix(ticket_id: str, approval_token: str, performed_by: str = "human_op
         ))
 
         # 4. Record in audit_log
+        audit_details = {
+            "remediation_summary": remediation_summary,
+            "rows_affected": rows_affected,
+            **execution_details,
+        }
         cur.execute("""
             INSERT INTO audit_log (ticket_id, action, performed_by, before_counts, after_counts, details)
             VALUES (%s, %s, %s, %s, %s, %s)
@@ -294,7 +303,7 @@ def apply_fix(ticket_id: str, approval_token: str, performed_by: str = "human_op
             performed_by,
             json.dumps(before_counts),
             json.dumps(after_counts),
-            json.dumps({"remediation_summary": remediation_summary, "rows_affected": rows_affected})
+            json.dumps(audit_details),
         ))
         audit_id = cur.fetchone()["id"]
 
@@ -309,7 +318,9 @@ def apply_fix(ticket_id: str, approval_token: str, performed_by: str = "human_op
             "audit_id": audit_id,
             "before_counts": before_counts,
             "after_counts": after_counts,
-            "remediation_summary": remediation_summary
+            "rows_affected": rows_affected,
+            "remediation_summary": remediation_summary,
+            **execution_details,
         }
     except Exception as e:
         if conn:

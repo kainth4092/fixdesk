@@ -8,7 +8,7 @@ This audit compares [.env.example](.env.example), your local `.env`, and every e
 
 - **Git Protection**: `.env` is matched by `.gitignore` (`*.env`) and is **not tracked by Git** (`git ls-files .env` = `0`).
 - **Docker Compose Match**: [infra/docker-compose.yml](infra/docker-compose.yml) exposes PostgreSQL on `localhost:5434` (`${POSTGRES_PORT:-5434}:5432`). Your `.env` uses `POSTGRES_HOST=localhost` and `POSTGRES_PORT=5434`, which **matches**.
-- **Database Name Note**: Your `.env` has `POSTGRES_DB`, `DATABASE_URL`, and `READONLY_DATABASE_URL` pointing to `business_assistant` (the pre-rename database), while [infra/docker-compose.yml](infra/docker-compose.yml) defaults to `fixdesk`. Both databases exist on port `5434`, so `business_assistant` works if intentional, or you can switch those three lines to `fixdesk`.
+- **Database Name Note**: Your `.env` has `POSTGRES_DB`, `DATABASE_URL`, and `READONLY_DATABASE_URL` pointing to an existing legacy database name on port `5434`, while [infra/docker-compose.yml](infra/docker-compose.yml) defaults to `fixdesk`. Both databases exist on port `5434`, so the existing setting works if intentional, or you can switch those three lines to `fixdesk`.
 - **Gemini Key Format**: `GOOGLE_API_KEY` is `SET` (53 characters, starts with `AQ.`, no surrounding quotes). Google AI Studio transitioned newly created keys from `AIza...` to `AQ....`, so this **format looks valid**.
 
 ---
@@ -17,7 +17,7 @@ This audit compares [.env.example](.env.example), your local `.env`, and every e
 
 1. **Create a GCS bucket & set `GCS_BUCKET` + `FILE_STORE_BACKEND=gcp` (if you want GCS uploads + BigQuery Parquet loading)**: Your `.env` already has `STORAGE_BACKEND=gcp` and `GCP_PROJECT_ID`, so adding `GCS_BUCKET` lets PySpark write Parquet to Cloud Storage (`gs://<bucket>/clean/`) and load BigQuery directly.
 2. **Add explicit BigQuery & AI safety-cap variables to `.env`**: Add `BQ_DATASET`, `BQ_SANDBOX_DATASET`, `BQ_MAX_BYTES_BILLED`, `GCP_MULTI_REGION`, `GCP_REGION`, `AI_DAILY_REQUEST_LIMIT`, `AI_DAILY_TOKEN_LIMIT`, and `AI_BUDGET_WARN_RATIO` (they fall back to defaults right now, but setting them in `.env` makes limits explicit).
-3. **Decide whether `.env` should point to `fixdesk` instead of `business_assistant`**: Even with `STORAGE_BACKEND=gcp`, Support Desk tickets, audit logs, and chat history stay in local PostgreSQL (`DATABASE_URL`).
+3. **Decide whether `.env` should point to `fixdesk` instead of the legacy database name**: Even with `STORAGE_BACKEND=gcp`, Support Desk tickets, audit logs, and chat history stay in local PostgreSQL (`DATABASE_URL`).
 4. **Add Project Init & Rate-Limit defaults (`PROJECTS_CONFIG_PATH`, `CODE_RAG_*`, `SUPPORT_RATE_LIMIT_PER_HOUR`)**: Optional right now because defaults work automatically, but cleaner to keep in `.env`.
 5. **Skip Email, Slack, Teams, Telegram, and GitHub for now unless you want those integrations**: Email and Slack are optional support channels; Teams is a stub only; **Telegram and `GITHUB_TOKEN` are not implemented in Fixdesk's code**.
 
@@ -34,11 +34,11 @@ This audit compares [.env.example](.env.example), your local `.env`, and every e
 | `EMBEDDING_MODEL` | 768-D RAG embedding model name | `SET` (format looks valid) | yes | [Section 4.1](#41-google_api_key-google-ai-studio) |
 | `POSTGRES_HOST` | Local PostgreSQL host (`support_tickets`, `audit_log`, `code_rag`) | `SET` (`localhost`, matches Compose) | yes | [Section 4.2](#42-database_url-and-postgresql-settings) |
 | `POSTGRES_PORT` | Local PostgreSQL port (`5434` mapped to container `5432`) | `SET` (`5434`, matches Compose) | yes | [Section 4.2](#42-database_url-and-postgresql-settings) |
-| `POSTGRES_DB` | PostgreSQL database name | `SET` (legacy `business_assistant` vs Compose `fixdesk`) | yes | [Section 4.2](#42-database_url-and-postgresql-settings) |
+| `POSTGRES_DB` | PostgreSQL database name | `SET` (legacy DB name vs Compose `fixdesk`) | yes | [Section 4.2](#42-database_url-and-postgresql-settings) |
 | `POSTGRES_USER` | PostgreSQL admin user | `SET` (format looks valid) | yes | [Section 4.2](#42-database_url-and-postgresql-settings) |
 | `POSTGRES_PASSWORD` | PostgreSQL admin password | `SET` (format looks valid) | yes | [Section 4.2](#42-database_url-and-postgresql-settings) |
-| `DATABASE_URL` | Read/write Postgres DSN (tickets, audit log, chat history, code RAG) | `SET` (valid URL, points to `business_assistant`) | yes | [Section 4.2](#42-database_url-and-postgresql-settings) |
-| `READONLY_DATABASE_URL` | Read-only Postgres DSN (`sales_readonly`) | `SET` (valid URL, points to `business_assistant`) | yes | [Section 4.2](#42-database_url-and-postgresql-settings) |
+| `DATABASE_URL` | Read/write Postgres DSN (tickets, audit log, chat history, code RAG) | `SET` (valid URL, points to legacy DB on port `5434`) | yes | [Section 4.2](#42-database_url-and-postgresql-settings) |
+| `READONLY_DATABASE_URL` | Read-only Postgres DSN (`sales_readonly`) | `SET` (valid URL, points to legacy DB on port `5434`) | yes | [Section 4.2](#42-database_url-and-postgresql-settings) |
 | `BACKEND_HOST` | FastAPI listen host | `SET` (format looks valid) | yes | Local default `0.0.0.0` |
 | `BACKEND_PORT` | FastAPI listen port | `SET` (integer `8000`) | yes | Local default `8000` |
 | `ALLOWED_ORIGINS` | FastAPI CORS allowlist | `SET` (valid comma-separated HTTP origins) | yes | Local default `http://localhost:3000,http://127.0.0.1:3000` |
@@ -153,7 +153,7 @@ This audit compares [.env.example](.env.example), your local `.env`, and every e
      ```bash
      docker compose -f infra/docker-compose.yml up -d postgres
      ```
-  2. Update `.env` if you want to switch from `business_assistant` to the `fixdesk` database:
+  2. Update `.env` if you want to switch from the legacy database name to the `fixdesk` database:
      ```env
      POSTGRES_HOST=localhost
      POSTGRES_PORT=5434

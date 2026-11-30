@@ -39,7 +39,13 @@ from backend.cloud.gcp_bigquery import BigQuerySalesStore
 from backend.cloud.gcp_storage import GcsFileStore
 from backend.cloud.gcp_vector import BigQueryCodeVectorStore, BigQueryVectorStore
 from backend.cloud.interfaces import CloudPrivacyError
-from backend.cloud.local_impl import LocalFileStore, PgVectorStore, PostgresSalesStore
+from backend.cloud.local_impl import (
+    GeminiApiEmbeddingClient,
+    GeminiApiLlmClient,
+    LocalFileStore,
+    PgVectorStore,
+    PostgresSalesStore,
+)
 from backend.cloud.sql_guard import (
     build_ctas_from_update,
     is_bigquery_sandbox_dml_error,
@@ -201,6 +207,17 @@ def test_factory_selection_switches_cleanly(monkeypatch):
     assert isinstance(get_sales_store(), BigQuerySalesStore)
     assert isinstance(get_vector_store(), BigQueryVectorStore)
     assert isinstance(get_file_store(), GcsFileStore)
+
+    # Local LLM/Embedding overrides must never call Vertex AI even when GCP_PROJECT_ID is set
+    monkeypatch.setenv("VECTOR_BACKEND", "local")
+    monkeypatch.setenv("FILE_STORE_BACKEND", "local")
+    monkeypatch.setenv("LLM_BACKEND", "local")
+    monkeypatch.setenv("EMBEDDING_BACKEND", "local")
+    monkeypatch.setenv("GOOGLE_API_KEY", "test_key_non_vertex_1234567890")
+    llm_cli = get_llm_client()
+    emb_cli = get_embedding_client()
+    assert isinstance(llm_cli, GeminiApiLlmClient)
+    assert isinstance(emb_cli, GeminiApiEmbeddingClient)
 
 
 # ------------------------------------------------------------------------------

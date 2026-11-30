@@ -1,22 +1,30 @@
-# System Readiness & User Action Items (`BLOCKED.md`)
+# System Readiness & Billing-Gated / Blocked Items (`BLOCKED.md`)
 
-## Core Platform Status: Operational & Verified
+## Core Platform Status: Operational in BigQuery Sandbox Hybrid Mode
 
-- **PostgreSQL + pgvector (`fixdesk`)**, **FastAPI Backend (`:8000`)**, **Next.js Frontend (`:3000`)**, **PySpark Universal Pipeline**, **Gemini 3.5 Flash Lite + Gemini Embedding 2 (768-D)**, and **Support Desk Channels Architecture** are implemented and tested (offline/fake payloads in pytest).
+- **BigQuery Sandbox (`STORAGE_BACKEND=gcp`, `GCP_PROJECT_ID=project-6b8df428-60c1-4215-b71`)**: Live and verified (`46,105` rows loaded via Parquet batch jobs, read-only SQL queries verified in `01 Analysis` Evidence panel, Support Desk Sandbox preview + approval verified via `CREATE OR REPLACE TABLE ... AS SELECT` CTAS fallback).
+- **Local Components**: FastAPI backend (`:8000`), Next.js frontend (`:3000`), PostgreSQL + `pgvector` (`support_tickets`, `audit_log`, `conversations`, `code_rag`), local PySpark ETL, `FILE_STORE_BACKEND=local`, `VECTOR_BACKEND=local`, `LLM_BACKEND=local` (`gemini_api`), and `EMBEDDING_BACKEND=local` (`gemini_api`).
 
 ---
 
-## Blocked / Pending User Action Items
+## Services & Features Blocked by No-Billing GCP Project (`project-6b8df428-60c1-4215-b71`)
 
-### 1. Docker Daemon / PostgreSQL (`localhost:5434`) Inactive in Current Environment
-- **What is blocked**: The Docker daemon (`docker.service` / `/var/run/docker.sock`) is currently stopped on this Linux host and starting it requires `sudo`. As a result, live `postgresql://postgres:postgres_password@localhost:5434/fixdesk` (`pgvector`) is offline here.
-- **What still works & is verified**: All schema DDL (`infra/code_rag_schema.sql`, `infra/init.sql`), `PostgresCodeStore` parameterized queries, CLI (`project-init`), MCP tools, FastAPI `/projects*` endpoints, secret exclusion/redaction, AST chunking, frontend build, Playwright E2E, and automated pytest suites are implemented and verified offline.
-- **Exact command for user to unblock live database & run Project Init against pgvector**:
-  ```bash
-  sudo systemctl start docker
-  docker compose -f infra/docker-compose.yml up -d postgres
-  ./.venv/bin/project-init index fixdesk
-  ```
+Because `project-6b8df428-60c1-4215-b71` has **no billing account enabled**, the following GCP features require billing and are **not enabled or used** in this configuration:
+
+1. **BigQuery DML (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) and Streaming Inserts (`insert_rows_json`)**
+   - **Why blocked**: BigQuery Sandbox (free tier without billing) rejects DML statements and streaming inserts.
+   - **Current handling**: Fixdesk automatically uses Parquet/JSON batch load jobs (`load_table_from_file`, `load_table_from_json`, `copy_table`) for pipeline loads/metadata and falls back gracefully to `CREATE OR REPLACE TABLE ... AS SELECT` (CTAS) for Support Desk sandbox preview and `apply_fix`, displaying a clear Sandbox fallback notice in the UI.
+2. **Cloud Storage (`GCS_BUCKET` / `FILE_STORE_BACKEND=gcp`)**
+   - **Why blocked**: Creating and writing to GCS buckets requires an active Cloud Billing account on the project.
+   - **Current handling**: Kept `FILE_STORE_BACKEND=local` (`LocalFileStore` under `./data` and `./docs`).
+3. **Vertex AI Gemini & Embeddings (`LLM_BACKEND=vertexai`, `EMBEDDING_BACKEND=vertexai`) & Vertex RAG Engine (`DOCUMENT_RAG_BACKEND=vertex_rag_engine`)**
+   - **Why blocked**: Enabling `aiplatform.googleapis.com` and calling Vertex AI endpoints requires a billing-linked GCP project.
+   - **Current handling**: Kept `LLM_BACKEND=local` and `EMBEDDING_BACKEND=local`, routing via free-tier Gemini Developer API (`GOOGLE_API_KEY`) instead of Vertex AI.
+4. **BigQuery Vector Search (`VECTOR_BACKEND=gcp` / `fixdesk_vectors`)**
+   - **Why blocked**: Kept local per no-billing Sandbox scope (and large-scale vector index management / optional Vertex embedding pipelines target paid billing tiers).
+   - **Current handling**: Kept `VECTOR_BACKEND=local` (`PgVectorStore` on local PostgreSQL `pgvector`).
+5. **Cloud Compute / Managed Infra (Secret Manager, Dataproc, Cloud Run, GCE VMs, Cloud SQL)**
+   - **Why blocked**: All require GCP billing and are excluded by Fixdesk's laptop-runtime hybrid design.
 
 ### 2. Live External Support Channels (Unconfigured `.env` Credentials)
 

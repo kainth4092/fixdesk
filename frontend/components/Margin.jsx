@@ -146,8 +146,25 @@ export default function Margin({
                 <Database className="w-3.5 h-3.5" strokeWidth={1.5} />
                 SQL Evidence
               </span>
-              <span>Read-only</span>
+              <span>
+                {sqlSource.backend === "gcp" ? "BigQuery · Read-only" : "Read-only"}
+              </span>
             </div>
+
+            {(sqlSource.job_id || sqlSource.dry_run_bytes !== undefined) && (
+              <div className="px-2.5 py-1.5 rounded-xs border border-grid bg-sunken/70 font-mono text-[10.5px] text-muted flex flex-wrap items-center justify-between gap-2">
+                {sqlSource.job_id && (
+                  <span className="truncate" title={sqlSource.job_id}>
+                    Job: <span className="text-ink font-semibold">{sqlSource.job_id}</span>
+                  </span>
+                )}
+                {sqlSource.dry_run_bytes !== undefined && sqlSource.dry_run_bytes !== null && (
+                  <span className="tabular-mono">
+                    Dry-run: <span className="text-ink font-semibold">{Number(sqlSource.dry_run_bytes).toLocaleString()} B</span>
+                  </span>
+                )}
+              </div>
+            )}
 
             <SqlBlock
               sql={sqlSource.query || "-- SQL statement recorded"}

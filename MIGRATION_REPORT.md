@@ -1,7 +1,7 @@
 # Hybrid Google Cloud Migration Report (`MIGRATION_REPORT.md`)
 
-**Date**: 2026-11-27  
-**Architecture Mode**: Hybrid — Laptop Runtime (Next.js frontend, FastAPI backend, LangGraph agents, MCP server, local PySpark ETL, pytest/Playwright) + GCP Cloud Data, File, AI, and Vector Services (`BigQuery`, `Cloud Storage`, `Vertex AI Gemini`, `BigQuery Vector Search`). Zero Cloud Run, GCE VMs, Cloud SQL, GPUs, or Dataproc clusters.
+**Date**: 2026-11-30  
+**Architecture Mode**: BigQuery Sandbox Hybrid (No-Billing GCP Project `project-6b8df428-60c1-4215-b71`) — Laptop Runtime (Next.js frontend, FastAPI backend, LangGraph agents, MCP server, local PySpark ETL, PostgreSQL + `pgvector` for tickets/audit log/docs/code RAG, local file store, Gemini Developer API via `GOOGLE_API_KEY`) + BigQuery Sandbox (`fixdesk`, `fixdesk_sandbox`). Zero Cloud Storage, Vertex AI, Secret Manager, Dataproc, Cloud Run, GCE VMs, or billing-enabled services.
 
 ---
 
@@ -46,21 +46,56 @@
 
 ---
 
-## 3. Observed Verification Results
+## 3. Active No-Billing Configuration & Sandbox Fixes
 
-| Check | Command | Observed Result |
-| :--- | :--- | :--- |
-| Core + GCP Migration pytest | `.venv/bin/python -m pytest tests/test_gcp_migration.py tests/test_sql_safety.py tests/test_api.py tests/test_rag.py tests/test_router.py tests/test_retry_cap.py tests/test_support_desk.py tests/test_support_channels.py tests/test_demo_target.py tests/test_rename_guardrail.py -v` | **69 passed** (0 failed) |
-| Full pytest suite | `.venv/bin/python -m pytest -v` | **84 passed** (0 failed; verified after updating `.venv/bin/project-init` shebang and initializing empty `fixdesk` DB on `localhost:5434`) |
-| Production code zero-mock scan | `grep -rn -iE "\b(mock|dummy|fake|lorem)\b" backend/ pipelines/ project_init/ mcp_server/ frontend/components/ frontend/app/` | **Clean** (0 matches) |
-| Frontend lint, build & unit tests | `cd frontend && npm run lint && npm run build && node --test tests/sse.test.mjs` | **Passed** (`eslint`: 0 errors; `next build`: compiled; `sse.test.mjs`: 4/4 passed) |
-| Playwright E2E & Axe WCAG AA | `cd frontend && npm run test:e2e` | **5 passed** (1.6m) |
-| Read-only GCP inventory | `.venv/bin/python scripts/gcp_inventory.py` | **Exited 0**; accurately reported local flags and missing ADC |
+- **`.env` Active Backend Flags**:
+  - `GCP_PROJECT_ID=project-6b8df428-60c1-4215-b71`
+  - `STORAGE_BACKEND=gcp` (`BigQuerySalesStore` targeting `fixdesk` and `fixdesk_sandbox` in `US`)
+  - `FILE_STORE_BACKEND=local` (`LocalFileStore`)
+  - `VECTOR_BACKEND=local` (`PgVectorStore`)
+  - `LLM_BACKEND=local` (`GeminiApiLlmClient` via `GOOGLE_API_KEY`, zero Vertex AI)
+  - `EMBEDDING_BACKEND=local` (`GeminiApiEmbeddingClient` via `GOOGLE_API_KEY`, zero Vertex AI)
+- **BigQuery Sandbox (No-Billing) Write-Path Hardening**:
+  - **Pipeline Loads**: `BigQuerySalesStore.load_sales_from_parquet()` writes `fixdesk.sales` via `load_table_from_file` (Parquet batch load jobs), mirrors `fixdesk_sandbox.sales_sandbox` via `copy_table`, and writes `fixdesk.quality_reports` + `fixdesk.schema_metadata` via `load_table_from_json` batch load jobs (zero DML, zero streaming).
+  - **Sandbox Preview & Approved `apply_fix`**: `BigQuerySalesStore._execute_update_with_sandbox_fallback()` detects Sandbox DML rejection (`is_bigquery_sandbox_dml_error`) and rebuilds the target table via dry-run-checked `CREATE OR REPLACE TABLE ... AS SELECT` (`ctas_sandbox_fallback`), displaying the fallback note in Support Desk UI (`TicketDetail.jsx`) while preserving the human `approval_token` gate and PostgreSQL `audit_log`.
+  - **Evidence Panel & Job Telemetry**: `BigQuerySalesStore.query_sales()`, `backend/agent/nodes.py`, and `frontend/components/Margin.jsx` propagate and render BigQuery SQL queries, `job_id`, `dry_run_bytes`, and result tables in the Evidence margin panel.
+  - **Fix Applied**: Updated `backend/cloud/config.py` and `backend/cloud/factories.py` so `LLM_BACKEND=local` and `EMBEDDING_BACKEND=local` explicitly use local/Gemini Developer API instead of defaulting to `auto` -> Vertex AI when `GCP_PROJECT_ID` + ADC are present.
 
 ---
 
-## 4. Stage 12 Live GCP Verification Status
+## 4. Live BigQuery Sandbox Verification Evidence (`project-6b8df428-60c1-4215-b71`)
 
-- **Status**: **Blocked on missing local ADC / `gcloud` / `GCP_PROJECT_ID` / `GCS_BUCKET` / billing** in this environment.
-- No live GCP resources were created or modified.
-- Exact operator commands to authenticate via ADC, generate setup commands, and verify live BigQuery/GCS/Vertex AI connectivity are documented in [BLOCKED.md](BLOCKED.md) and [scripts/gcp_setup.md](scripts/gcp_setup.md).
+### Dataset & Row Count Parity (`data/reviews.csv`)
+| Target | Dataset Location | Verified Row Count | Parity Check |
+| :--- | :--- | :--- | :--- |
+| Cleaned Parquet / `data/schema_metadata.json` | Local | `46,105` | Source count |
+| `project-6b8df428-60c1-4215-b71.fixdesk.sales` | `US` | `46,105` | Matches cleaned data (`100%`) |
+| `project-6b8df428-60c1-4215-b71.fixdesk_sandbox.sales_sandbox` | `US` | `46,105` | Matches cleaned data (`100%`) |
+| `project-6b8df428-60c1-4215-b71.fixdesk.quality_reports` | `US` | `2` | Appended via batch load job |
+| `project-6b8df428-60c1-4215-b71.fixdesk.schema_metadata` | `US` | `2` | Appended via batch load job |
+
+### BigQuery Job IDs & Dry-Run Bytes
+| Operation | Target / Query | BigQuery Job ID | Status | Bytes Processed / Dry-Run |
+| :--- | :--- | :--- | :--- | :--- |
+| PySpark Parquet load (`load_table_from_file`, part 0) | `fixdesk.sales` | `95555632-6209-4611-a5e0-92593bdb2f6f` | `DONE` | Batch load job (`$0`) |
+| PySpark Parquet load (`load_table_from_file`, part 1) | `fixdesk.sales` | `69d45d29-6bb8-440e-8617-95b4d997b4a2` | `DONE` | Batch load job (`$0`) |
+| PySpark Parquet load (`load_table_from_file`, part 2) | `fixdesk.sales` | `e9db8c18-a419-4927-95b0-ee888313dfb9` | `DONE` | Batch load job (`$0`) |
+| PySpark Parquet load (`load_table_from_file`, part 3) | `fixdesk.sales` | `3c312d9a-ce2d-4234-9436-4dbfa39018d9` | `DONE` | Batch load job (`$0`) |
+| Sandbox mirror copy (`copy_table`) | `fixdesk_sandbox.sales_sandbox` | `425d301b-aebd-4ff6-bf02-46e09b2a6c7c` | `DONE` | Batch copy job (`$0`) |
+| Quality report load (`load_table_from_json`) | `fixdesk.quality_reports` | `312035ce-b33f-408a-98ce-7fa7f0aec45d` | `DONE` | Batch load job (`$0`) |
+| Schema metadata load (`load_table_from_json`) | `fixdesk.schema_metadata` | `048c4ba4-5e1a-4f71-8e20-8f84f72b9b2d` | `DONE` | Batch load job (`$0`) |
+| Python row count check (`SELECT COUNT(*)`) | `fixdesk.sales` | `ba02d9ab-460c-413f-8393-0b117b3a708c` | `DONE` | `0` bytes |
+| UI `01 Analysis` query (`playstation-5` score & count) | `SELECT SUM(score) AS total_score, COUNT(*) AS count FROM \`project-6b8df428-60c1-4215-b71.fixdesk.sales\` WHERE LOWER(platform) LIKE '%playstation-5%' LIMIT 100` | `a6ebf277-5271-4111-a585-c4954a83b0b7` | `DONE` | `1,060,415` bytes (`Total Score: 206,427.0`, `Count: 41,607`; verified in Evidence Margin panel) |
+| UI `02 Support` sandbox preview CTAS (`tick_d0fd57f42f8b`, `audit_log` id `6`) | `CREATE OR REPLACE TABLE ...sales_sandbox` (`46,105` rows standardized) | `7ad416ae-15f8-417d-a6cd-58d22f7f2aee` | `DONE` | `24,650,184` bytes (`sandbox_mode_fallback` note shown in Ticket Detail UI) |
+| UI `02 Support` approved `apply_fix` CTAS (`tick_d0fd57f42f8b`, token `appr_8b6d23c9c79447b7`, `audit_log` id `7`–`8`) | `CREATE OR REPLACE TABLE ...fixdesk.sales` (`46,105` rows updated) | `b7725717-4059-4972-a100-0a574741d7bf` | `DONE` | `24,650,184` bytes CTAS (`25,341,759` total dry-run bytes across count + CTAS in `audit_log`) |
+
+---
+
+## 5. Offline Verification Results
+
+| Check | Command | Observed Result |
+| :--- | :--- | :--- |
+| Full offline pytest suite | `.venv/bin/python -m pytest -v` | **86 passed** (0 failed, offline defaults enforced via `tests/conftest.py`) |
+| Production code zero-forbidden-word check | `tests/test_zero_mock_guardrails.py::test_no_forbidden_patterns_in_production_code` | **Passed** |
+| Frontend lint & build | `cd frontend && npm run lint && npm run build` | **Passed** (`eslint`: 0 errors; `next build`: compiled) |
+| Live UI E2E (Analysis Evidence + Support Sandbox Preview & Approval) | Browser verification at `http://localhost:3000` | **Passed** (`46,105` rows; BigQuery SQL + Job ID + Dry-run bytes in Evidence panel; `tick_d0fd57f42f8b` sandbox preview + approval + `audit_log` verified) |

@@ -376,6 +376,12 @@ export default function TicketDetail({
                 <div className="font-mono text-[10.5px] font-bold uppercase tracking-wider text-muted">
                   Sandbox Before / After Verification
                 </div>
+                {sandboxDiff.fallback_note && (
+                  <div className="p-2.5 rounded-xs border border-grid-strong bg-sunken font-mono text-[11px] text-ink leading-relaxed">
+                    {sandboxDiff.fallback_note}
+                    {sandboxDiff.job_id ? ` (Job: ${sandboxDiff.job_id})` : ""}
+                  </div>
+                )}
                 {sandboxRows.length > 0 && (
                   <DataTable
                     rows={sandboxRows}

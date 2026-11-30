@@ -1,0 +1,66 @@
+services:
+  backend:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.backend
+    container_name: fixdesk_backend
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      - BACKEND_HOST=0.0.0.0
+      - BACKEND_PORT=8000
+      - HOME=/home/appuser
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-gcp}
+      - FILE_STORE_BACKEND=${FILE_STORE_BACKEND:-local}
+      - VECTOR_BACKEND=${VECTOR_BACKEND:-local}
+      - LLM_BACKEND=${LLM_BACKEND:-local}
+      - EMBEDDING_BACKEND=${EMBEDDING_BACKEND:-local}
+    volumes:
+      - ${HOME}/.config/gcloud:/home/appuser/.config/gcloud:ro
+      - ../data:/app/data
+      - ../docs:/app/docs
+    networks:
+      - fixdesk_network
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.frontend
+      args:
+        NEXT_PUBLIC_API_URL: /backend
+    container_name: fixdesk_frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      - BACKEND_URL=http://backend:8000
+      - NEXT_PUBLIC_API_URL=/backend
+    networks:
+      - fixdesk_network
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: fixdesk_caddy
+    restart: unless-stopped
+    depends_on:
+      - frontend
+      - backend
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - fixdesk_network
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  fixdesk_network:
+    name: fixdesk_network
+    driver: bridge
