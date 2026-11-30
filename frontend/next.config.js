@@ -3,6 +3,7 @@ const nextConfig = {
   reactStrictMode: true,
   output: process.env.STANDALONE ? "standalone" : undefined,
   poweredByHeader: false,
+  experimental: process.env.LOW_MEMORY_BUILD ? { cpus: 1, workerThreads: false } : undefined,
   turbopack: {
     root: __dirname,
   },

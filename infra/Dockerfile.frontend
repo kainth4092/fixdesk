@@ -26,10 +26,13 @@ COPY frontend/ ./
 ARG NEXT_PUBLIC_API_URL=http://localhost:8000
 ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 ENV STANDALONE=1
+ENV LOW_MEMORY_BUILD=1
+ENV NODE_OPTIONS="--max-old-space-size=640"
+ENV RAYON_NUM_THREADS=1
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV NODE_ENV=production
 
-RUN mkdir -p /app/public && npm run build
+RUN mkdir -p /app/public && ./node_modules/.bin/next build --webpack
 
 # ------------------------------------------------------------------------------
 # 3. Production Runner Stage
