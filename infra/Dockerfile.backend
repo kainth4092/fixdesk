@@ -3,7 +3,7 @@
 # Tech Stack: Python 3.11, OpenJDK JRE (for PySpark jobs), PostgreSQL client
 # ==============================================================================
 
-FROM python:3.11-slim as base
+FROM python:3.11-slim-bookworm AS base
 
 # Prevent Python from writing .pyc files and buffer stdout/stderr
 ENV PYTHONDONTWRITEBYTECODE=1 \
