@@ -282,3 +282,11 @@
   - [x] Stage 10: Print-only setup guide (`scripts/gcp_setup.md`), `.env.example`, `USAGE.md`, `ARCHITECTURE.md`, `EXPLAIN.md`, `INTERVIEW_QA.md`
   - [x] Stage 11: Contract tests, GCP safety/privacy tests, full pytest + frontend build + Playwright suite
   - [x] Stage 12: Live verification / `MIGRATION_REPORT.md` / `BLOCKED.md` (offline-verified; live GCP blocked on missing ADC/billing in `BLOCKED.md`)
+
+- [x] **Stage 22: Phase 2 — Message Intake, Specialist Router & Code RAG Linking**
+  - [x] Record architectural decisions in `DECISIONS.md` and keep `TASKS.md` updated
+  - [x] Stage 1 & 2: Audit Email/Slack/Teams adapters, implement `TelegramAdapter` (long polling + thread reply), extend `NormalizedChannelMessage` (HTML strip, length cap, attachments, raw audit preservation, `target_project` via `projects.yaml`), update `ChannelManager`
+  - [x] Stage 3, 4 & 5: Implement Pydantic-validated Gemini JSON-schema classification (`frontend_bug`, `backend_bug`, `api_issue`, `data_issue`, `deploy_request`, `question`, `other` + `needs_triage`), specialist LangGraph routing (`frontend_agent`, `backend_api_agent`, `data_agent`, `deploy_agent`, `question_agent`), and Phase 1 Codebase RAG context attachment (`linked_code`, `suspected_area`)
+  - [x] Stage 6, 7 & 9: Add thread follow-up grouping, plain-text file-path thread replies, Telegram token redaction, prompt-injection & channel-approval blocking tests
+  - [x] Stage 8: Update Support Desk UI (`Strip.jsx`, `StripBoard.jsx`, `Stamp.jsx`, `ChannelStatus.jsx`, `TicketDetail.jsx`, `SupportDeskView.jsx`) and build frontend cleanly
+  - [x] Stage 10 & 11: Add comprehensive offline pytest suite, update docs (`CHANNELS_SETUP.md`, `USAGE.md`, `ARCHITECTURE.md`, `EXPLAIN.md`, `INTERVIEW_QA.md`, `DEMO_SCRIPT.md`, `.env.example`, `BLOCKED.md`), verify locally and prepare EC2 redeploy steps

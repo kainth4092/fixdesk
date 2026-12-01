@@ -27,10 +27,15 @@ from email.header import decode_header
 from email.utils import parseaddr, parsedate_to_datetime
 from datetime import datetime, timezone
 from urllib.parse import quote
-from typing import Dict, Any, Optional, Callable
+from typing import Dict, Any, List, Optional, Callable
 
-from backend.support.adapters import ChannelAdapter, NormalizedChannelMessage
+from backend.support.adapters import (
+    ChannelAdapter,
+    NormalizedChannelMessage,
+    normalize_message_text,
+)
 from backend.support.security import parse_allowlist, redact_secrets, sanitize_channel_reply
+from project_init.config import resolve_target_project
 
 logger = logging.getLogger("support_channel_email")
 
@@ -117,12 +122,15 @@ class EmailAdapter(ChannelAdapter):
         if isinstance(raw_bytes, str):
             raw_bytes = raw_bytes.encode("utf-8", errors="replace")
 
+        attachments: List[Dict[str, Any]] = []
+        in_reply_to = ""
         if isinstance(raw_bytes, (bytes, bytearray)):
             msg = email.message_from_bytes(bytes(raw_bytes))
             from_header = _decode_header_value(msg.get("From"))
             sender_name, sender_email = parseaddr(from_header)
             subject = _decode_header_value(msg.get("Subject")) or "Support Request"
             message_id = _decode_header_value(msg.get("Message-ID"))
+            in_reply_to = _decode_header_value(msg.get("In-Reply-To"))
             references = _decode_header_value(msg.get("References"))
             date_hdr = msg.get("Date")
             try:
@@ -130,6 +138,20 @@ class EmailAdapter(ChannelAdapter):
             except Exception:
                 ts_iso = datetime.now(timezone.utc).isoformat()
             body = _extract_plain_body(msg)
+            if msg.is_multipart():
+                for part in msg.walk():
+                    disp = str(part.get("Content-Disposition") or "").lower()
+                    fname = part.get_filename()
+                    if "attachment" in disp or fname:
+                        raw_part = part.get_payload(decode=True) or b""
+                        attachments.append(
+                            {
+                                "kind": "attachment",
+                                "name": _decode_header_value(fname) or "attachment",
+                                "mime_type": str(part.get_content_type() or "application/octet-stream"),
+                                "size": len(raw_part),
+                            }
+                        )
         else:
             from_header = str(payload.get("from") or payload.get("sender_email") or "")
             parsed_name, parsed_email = parseaddr(from_header)
@@ -137,37 +159,50 @@ class EmailAdapter(ChannelAdapter):
             sender_email = str(payload.get("sender_email") or parsed_email or from_header)
             subject = str(payload.get("subject") or "Support Request")
             message_id = str(payload.get("message_id") or payload.get("external_message_id") or "")
+            in_reply_to = str(payload.get("in_reply_to") or "")
             references = str(payload.get("references") or "")
             ts_iso = payload.get("timestamp") or datetime.now(timezone.utc).isoformat()
             body = str(payload.get("body") or payload.get("text") or "").strip()
 
         sender_email_clean = sender_email.strip().lower()
         sender_name_clean = sender_name.strip() or sender_email_clean or "Email Sender"
-        text = f"{subject}\n\n{body}".strip() if subject and subject.lower() not in body.lower() else body
-        if not text:
-            text = subject
+        raw_combined = f"{subject}\n\n{body}".strip() if subject and subject.lower() not in body.lower() else body
+        if not raw_combined:
+            raw_combined = subject
+        clean_text, original_raw, _ = normalize_message_text(raw_combined)
 
         ext_id = message_id.strip() if message_id else "email_" + hashlib.sha256(
             f"{sender_email_clean}:{subject}:{body[:120]}".encode("utf-8")
         ).hexdigest()[:24]
 
-        thread_id = message_id.strip() or ext_id
+        ref_root = references.split()[0].strip() if references.strip() else ""
+        thread_id = in_reply_to.strip() or ref_root or message_id.strip() or ext_id
         thread_url = f"mailto:{sender_email_clean}?subject=Re:%20{quote(subject)}" if sender_email_clean else None
+        target_project = resolve_target_project(
+            channel=self.channel_name,
+            channel_ref=sender_email_clean,
+            text=clean_text,
+            explicit_project=payload.get("target_project"),
+        )
 
         return NormalizedChannelMessage(
             sender_name=sender_name_clean,
             sender_id=sender_email_clean or sender_name_clean,
             sender_email=sender_email_clean or "client@example.com",
             channel=self.channel_name,
-            text=text,
+            text=clean_text,
+            raw_text=original_raw,
             timestamp=ts_iso,
             thread_id=thread_id,
             external_message_id=ext_id,
             thread_url=thread_url,
+            attachments=attachments,
+            target_project=target_project,
             metadata={
                 "to_email": sender_email_clean,
                 "subject": subject,
                 "message_id": message_id.strip(),
+                "in_reply_to": in_reply_to.strip(),
                 "references": references.strip(),
             },
         )

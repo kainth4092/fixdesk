@@ -17,8 +17,13 @@ import threading
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, Callable
 
-from backend.support.adapters import ChannelAdapter, NormalizedChannelMessage
+from backend.support.adapters import (
+    ChannelAdapter,
+    NormalizedChannelMessage,
+    normalize_message_text,
+)
 from backend.support.security import parse_allowlist, redact_secrets, sanitize_channel_reply
+from project_init.config import resolve_target_project
 
 logger = logging.getLogger("support_channel_slack")
 
@@ -83,7 +88,22 @@ class SlackAdapter(ChannelAdapter):
         channel_type = str(event.get("channel_type") or payload.get("channel_type") or ("im" if channel_id.startswith("D") else "channel"))
         user_id = str(event.get("user") or payload.get("user_id") or payload.get("user_name") or "Slack User")
         raw_text = str(event.get("text") or payload.get("text") or "")
-        clean_text = re.sub(r"<@[A-Za-z0-9_]+>\s*", "", raw_text).strip()
+        # Normalize Slack link syntax (<url|label> -> label) and strip leading bot mentions while keeping raw_text untouched.
+        demangled = re.sub(r"<@[A-Za-z0-9_]+>\s*", "", raw_text)
+        demangled = re.sub(r"<(?:mailto:[^|>]+|https?://[^|>]+)\|([^>]+)>", r"\1", demangled)
+        demangled = re.sub(r"<(https?://[^>]+)>", r"\1", demangled)
+        clean_text, _, _ = normalize_message_text(demangled)
+
+        attachments = [
+            {
+                "kind": "file",
+                "name": str(f.get("name") or f.get("title") or "attachment"),
+                "mime_type": str(f.get("mimetype") or "application/octet-stream"),
+                "size": int(f.get("size") or 0),
+            }
+            for f in (event.get("files") or payload.get("files") or [])
+            if isinstance(f, dict)
+        ]
 
         ts = str(event.get("ts") or payload.get("ts") or "")
         thread_ts = str(event.get("thread_ts") or ts or "")
@@ -97,6 +117,12 @@ class SlackAdapter(ChannelAdapter):
 
         sender_name = str(payload.get("user_name") or event.get("user_name") or user_id)
         thread_url = payload.get("permalink") or event.get("permalink")
+        target_project = resolve_target_project(
+            channel=self.channel_name,
+            channel_ref=channel_id,
+            text=clean_text,
+            explicit_project=payload.get("target_project"),
+        )
 
         return NormalizedChannelMessage(
             sender_name=sender_name,
@@ -104,10 +130,13 @@ class SlackAdapter(ChannelAdapter):
             sender_email=f"{user_id.lower()}@slack.local",
             channel=self.channel_name,
             text=clean_text,
+            raw_text=raw_text.strip(),
             timestamp=ts_iso,
             thread_id=thread_id,
             external_message_id=ext_id,
             thread_url=thread_url,
+            attachments=attachments,
+            target_project=target_project,
             metadata={
                 "channel_id": channel_id,
                 "channel_type": channel_type,

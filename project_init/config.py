@@ -3,9 +3,10 @@ Configuration loader & path-confinement utilities for Project Init (`projects.ya
 """
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -22,6 +23,7 @@ class ProjectConfig:
     cloud_index_allowed: bool = False
     include: List[str] = field(default_factory=list)
     exclude: List[str] = field(default_factory=list)
+    channels: Dict[str, List[str]] = field(default_factory=dict)
 
     @property
     def root_path(self) -> Path:
@@ -64,6 +66,16 @@ def load_projects_config(config_path: Optional[str] = None) -> List[ProjectConfi
         # Resolve relative paths against config file directory
         p = Path(local_path_raw)
         resolved = str((base_dir / p).resolve()) if not p.is_absolute() else str(p.resolve())
+        raw_channels = entry.get("channels") or {}
+        channels_map: Dict[str, List[str]] = {}
+        if isinstance(raw_channels, dict):
+            for ch_name, ch_targets in raw_channels.items():
+                key = str(ch_name).strip().lower()
+                if isinstance(ch_targets, list):
+                    channels_map[key] = [str(v).strip() for v in ch_targets if str(v).strip()]
+                elif ch_targets is not None and str(ch_targets).strip():
+                    channels_map[key] = [str(ch_targets).strip()]
+
         configs.append(
             ProjectConfig(
                 name=name,
@@ -72,9 +84,53 @@ def load_projects_config(config_path: Optional[str] = None) -> List[ProjectConfi
                 cloud_index_allowed=bool(entry.get("cloud_index_allowed", False)),
                 include=[str(g) for g in (entry.get("include") or [])],
                 exclude=[str(g) for g in (entry.get("exclude") or [])],
+                channels=channels_map,
             )
         )
     return configs
+
+
+def resolve_target_project(
+    channel: str = "",
+    channel_ref: Optional[str] = None,
+    text: str = "",
+    explicit_project: Optional[str] = None,
+    config_path: Optional[str] = None,
+) -> str:
+    """
+    Resolve which registered project in projects.yaml owns an incoming message.
+    Priority: explicit project -> channel-to-project mapping -> keyword/tag match -> first registered project.
+    """
+    configs = load_projects_config(config_path=config_path)
+    if not configs:
+        return (explicit_project or "fixdesk").strip() or "fixdesk"
+
+    by_name = {cfg.name.lower(): cfg.name for cfg in configs}
+    if explicit_project and explicit_project.strip().lower() in by_name:
+        return by_name[explicit_project.strip().lower()]
+
+    ch_key = (channel or "").strip().lower()
+    ref_val = (channel_ref or "").strip().lower()
+    if ch_key and ref_val:
+        for cfg in configs:
+            targets = [t.lower() for t in (cfg.channels.get(ch_key) or [])]
+            if ref_val in targets or "*" in targets:
+                return cfg.name
+
+    lowered = (text or "").lower()
+    explicit_tag = re.search(r"\b(?:project|repo)\s*[:=]\s*([a-z0-9_-]+)", lowered)
+    if explicit_tag and explicit_tag.group(1) in by_name:
+        return by_name[explicit_tag.group(1)]
+
+    bracket_tag = re.search(r"\[([a-z0-9_-]+)\]", lowered)
+    if bracket_tag and bracket_tag.group(1) in by_name:
+        return by_name[bracket_tag.group(1)]
+
+    for cfg in configs:
+        if re.search(rf"\b{re.escape(cfg.name.lower())}\b", lowered):
+            return cfg.name
+
+    return configs[0].name
 
 
 def get_project_config(project_name: str, config_path: Optional[str] = None) -> ProjectConfig:

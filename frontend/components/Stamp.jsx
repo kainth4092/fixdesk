@@ -47,6 +47,18 @@ const STAMP_MAP = {
     borderVar: "var(--seal-red)",
     bgVar: "var(--seal-red-tint)",
   },
+  needs_triage: {
+    label: "NEEDS TRIAGE",
+    colorVar: "var(--amber-ink)",
+    borderVar: "var(--amber)",
+    bgVar: "var(--amber-tint)",
+  },
+  queued: {
+    label: "QUEUED",
+    colorVar: "var(--route-docs-ink)",
+    borderVar: "var(--route-docs)",
+    bgVar: "var(--route-docs-tint)",
+  },
   investigating: {
     label: "INVESTIGATING",
     colorVar: "var(--route-data-ink)",

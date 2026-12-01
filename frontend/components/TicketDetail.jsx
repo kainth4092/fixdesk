@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import { X, Copy, Check, ExternalLink, ShieldAlert } from "lucide-react";
+import { X, Copy, Check, ExternalLink, ShieldAlert, FileCode2, MessageSquare } from "lucide-react";
 import Stamp from "./Stamp";
 import SqlBlock from "./SqlBlock";
 import DataTable from "./DataTable";
@@ -22,7 +22,7 @@ function getSafeExternalUrl(raw) {
   if (!raw || typeof raw !== "string") return null;
   try {
     const parsed = new URL(raw);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    if (["http:", "https:", "mailto:"].includes(parsed.protocol)) {
       return parsed.toString();
     }
   } catch {
@@ -170,9 +170,17 @@ export default function TicketDetail({
     ? "rejected"
     : isPendingApproval
     ? "needs_review"
+    : ticket?.status === "needs_triage"
+    ? "needs_triage"
+    : ticket?.status === "queued"
+    ? "queued"
     : ticket?.status === "investigating"
     ? "investigating"
     : "new";
+
+  const linkedCode = Array.isArray(ticket?.linked_code) ? ticket.linked_code : [];
+  const followups = Array.isArray(ticket?.thread_followups) ? ticket.thread_followups : [];
+  const attachments = Array.isArray(ticket?.attachments) ? ticket.attachments : [];
 
   return (
     <div
@@ -243,6 +251,11 @@ export default function TicketDetail({
                   <span className="text-muted truncate">&lt;{clientEmail}&gt;</span>
                 </div>
                 <div className="flex items-center gap-2">
+                  {ticket.target_project && (
+                    <span className="px-1.5 py-0.5 rounded-xs border border-grid bg-paper text-muted font-semibold">
+                      {ticket.target_project}
+                    </span>
+                  )}
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-xs border border-grid bg-sunken text-ink font-bold">
                     <ChannelIcon className="w-3 h-3" strokeWidth={1.6} />
                     {chInfo.label}
@@ -264,7 +277,100 @@ export default function TicketDetail({
               <div className="font-sans text-sm text-ink leading-relaxed whitespace-pre-wrap break-words bg-sunken/50 p-3 rounded-xs border border-grid/70">
                 {messageContent}
               </div>
+
+              {attachments.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1 font-mono text-[10.5px] text-muted">
+                  {attachments.map((att, idx) => (
+                    <span key={idx} className="px-1.5 py-0.5 rounded-xs border border-grid bg-paper text-ink">
+                      {att.name || att.kind || "attachment"}
+                    </span>
+                  ))}
+                </div>
+              )}
             </section>
+
+            {/* Routing & Linked Code Context (Phase 1 Code RAG) */}
+            {(ticket.routed_agent || ticket.classification_reason || ticket.suspected_area || linkedCode.length > 0) && (
+              <section className="p-3.5 rounded-xs border border-grid bg-raised space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-grid">
+                  <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-bold uppercase tracking-wider text-muted">
+                    <FileCode2 className="w-3.5 h-3.5 text-route-data-ink" strokeWidth={1.6} />
+                    <span>Specialist Routing &amp; Code Context</span>
+                  </div>
+                  {ticket.routed_agent && (
+                    <span className="px-2 py-0.5 rounded-xs border border-grid bg-sunken font-mono text-[10.5px] font-bold text-ink">
+                      Agent: {String(ticket.routed_agent).replace(/_/g, " ")}
+                    </span>
+                  )}
+                </div>
+
+                {ticket.classification_reason && (
+                  <p className="font-mono text-[11px] text-muted leading-snug break-words">
+                    Classifier note: {ticket.classification_reason}
+                  </p>
+                )}
+
+                {ticket.suspected_area && (
+                  <p className="font-sans text-xs text-ink leading-relaxed break-words">
+                    {ticket.suspected_area}
+                  </p>
+                )}
+
+                {linkedCode.length > 0 ? (
+                  <ul className="space-y-1.5">
+                    {linkedCode.map((item, idx) => (
+                      <li
+                        key={`${item.file_path || idx}-${item.start_line || 0}`}
+                        className="p-2 rounded-xs border border-grid bg-paper flex flex-col gap-0.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                          <span className="font-bold text-route-data-ink break-all">
+                            {item.citation || `${item.file_path}:${item.start_line}-${item.end_line}`}
+                          </span>
+                          {item.symbol_name && (
+                            <span className="px-1.5 py-0 rounded-xs border border-grid bg-sunken text-ink text-[10px]">
+                              {item.symbol_name}
+                            </span>
+                          )}
+                        </div>
+                        {item.summary && (
+                          <span className="font-sans text-[11.5px] text-muted leading-snug break-words">
+                            {item.summary}
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="font-mono text-[11px] text-muted">
+                    No relevant code chunks found in indexed codebase.
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Thread Follow-up Messages */}
+            {followups.length > 0 && (
+              <section className="p-3.5 rounded-xs border border-grid bg-raised space-y-2">
+                <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-bold uppercase tracking-wider text-muted">
+                  <MessageSquare className="w-3.5 h-3.5 text-ink" strokeWidth={1.6} />
+                  <span>Thread Follow-ups ({followups.length})</span>
+                </div>
+                <div className="space-y-1.5">
+                  {followups.map((item, idx) => (
+                    <div key={item.external_message_id || idx} className="p-2.5 rounded-xs border border-grid bg-paper space-y-1">
+                      <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-muted">
+                        <span className="font-bold text-ink">{item.sender_name || item.sender_id}</span>
+                        <span className="tabular-mono">{item.timestamp ? formatClockTime(item.timestamp) : ""}</span>
+                      </div>
+                      <p className="font-sans text-xs text-ink whitespace-pre-wrap break-words leading-snug">
+                        {item.text}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
 
             {/* Security Flag Alert */}
             {isFlagged && (

@@ -98,10 +98,18 @@ CREATE TABLE IF NOT EXISTS support_tickets (
     client_email VARCHAR(128) NOT NULL DEFAULT 'client@example.com',
     sender_id VARCHAR(128),
     channel VARCHAR(64) NOT NULL DEFAULT 'webhook',
+    target_project VARCHAR(128) NOT NULL DEFAULT 'fixdesk',
     message TEXT NOT NULL,
+    raw_message TEXT,
     status VARCHAR(32) NOT NULL DEFAULT 'new',
     classification VARCHAR(32),
     confidence NUMERIC(4, 3) DEFAULT 0.000,
+    classification_reason TEXT,
+    routed_agent VARCHAR(64),
+    suspected_area TEXT,
+    linked_code JSONB DEFAULT '[]'::jsonb,
+    attachments JSONB DEFAULT '[]'::jsonb,
+    thread_followups JSONB DEFAULT '[]'::jsonb,
     investigation JSONB DEFAULT '{}'::jsonb,
     proposed_fix JSONB DEFAULT '{}'::jsonb,
     sandbox_diff JSONB DEFAULT '{}'::jsonb,
@@ -119,6 +127,7 @@ CREATE TABLE IF NOT EXISTS support_tickets (
 );
 CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets(status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_support_tickets_channel_ext_id ON support_tickets(channel, external_message_id) WHERE external_message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_support_tickets_channel_thread ON support_tickets(channel, thread_id) WHERE thread_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_support_tickets_sender_rate ON support_tickets(channel, sender_id, created_at);
 
 CREATE TABLE IF NOT EXISTS audit_log (

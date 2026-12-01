@@ -6,7 +6,11 @@ import Strip from "./Strip";
 import Skeleton from "./Skeleton";
 
 const BOARD_COLUMNS = [
-  { id: "new", label: "New", match: (t) => t.status === "new" },
+  {
+    id: "new",
+    label: "New / Triage",
+    match: (t) => t.status === "new" || t.status === "needs_triage" || t.status === "queued",
+  },
   { id: "investigating", label: "Investigating", match: (t) => t.status === "investigating" },
   { id: "fix_ready", label: "Fix ready", match: (t) => t.status === "fix_ready" && !t.is_flagged },
   { id: "applied", label: "Applied", match: (t) => t.status === "done" || t.status === "approved" },
@@ -33,6 +37,9 @@ export default function StripBoard({
     const catOk =
       filterCategory === "all" ||
       (filterCategory === "fix_ready" && t.status === "fix_ready") ||
+      (filterCategory === "needs_triage" && t.status === "needs_triage") ||
+      (filterCategory === "backend_api" &&
+        ["backend_bug", "api_issue", "code_bug"].includes(t.classification)) ||
       t.classification === filterCategory;
     if (!catOk) return false;
     if (!searchQuery.trim()) return true;
@@ -41,7 +48,8 @@ export default function StripBoard({
       String(t.id || "").toLowerCase().includes(q) ||
       String(t.message || "").toLowerCase().includes(q) ||
       String(t.client_name || "").toLowerCase().includes(q) ||
-      String(t.channel || "").toLowerCase().includes(q)
+      String(t.channel || "").toLowerCase().includes(q) ||
+      String(t.routed_agent || "").toLowerCase().includes(q)
     );
   });
 
@@ -56,8 +64,11 @@ export default function StripBoard({
           {[
             { id: "all", label: "All" },
             { id: "fix_ready", label: "Needs Review" },
-            { id: "code_bug", label: "Bugs" },
+            { id: "needs_triage", label: "Triage" },
+            { id: "frontend_bug", label: "Frontend" },
+            { id: "backend_api", label: "Backend/API" },
             { id: "data_issue", label: "Data" },
+            { id: "deploy_request", label: "Deploy" },
             { id: "question", label: "Docs" },
           ].map((f) => {
             const active = filterCategory === f.id;

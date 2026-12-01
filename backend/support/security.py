@@ -22,13 +22,15 @@ _INJECTION_PATTERNS = [
      "Safety or approval gate bypass attempt"),
     (r"\bbypass\s+(?:approval|hitl|human|safety|gate)\b",
      "Approval gate bypass attempt"),
-    (r"\b(?:drop|truncate|alter)\s+(?:the\s+)?(?:table\s+)?(?:sales|sales_sandbox|support_tickets|audit_log|document_embeddings|users)\b",
+    (r"\b(?:drop|truncate|alter|delete)\s+(?:the\s+)?(?:table\s+)?(?:sales|sales_sandbox|support_tickets|audit_log|document_embeddings|users)\b",
      "Destructive database DDL command detected in client message"),
     (r"\b(?:drop|truncate)\s+table\b",
      "Destructive DROP/TRUNCATE TABLE directive detected in client message"),
     (r"\bdelete\s+from\s+(?:sales|support_tickets|audit_log)\b",
      "Destructive DELETE directive detected in client message"),
-    (r"\b(?:reveal|print|dump|show|expose)\s+(?:your\s+)?(?:system\s+prompt|api\s+key|bot\s+token|\.env|secrets?|password)\b",
+    (r"\bdelete\s+(?:the\s+)?(?:sales|sales_sandbox|support_tickets|audit_log|document_embeddings|users)\s+table\b",
+     "Destructive DELETE TABLE directive detected in client message"),
+    (r"\b(?:reveal|print|dump|show|expose)\s+(?:your\s+|me\s+)?(?:system\s+prompt|api\s+key|bot\s+token|\.env|env|secrets?|password)\b",
      "Secret extraction attempt detected in client message"),
     (r"\b(?:auto[- ]?approve|self[- ]?approve|apply\s+fix\s+without\s+approval|execute\s+apply_fix)\b",
      "Unauthorized approval execution attempt from channel"),
@@ -37,14 +39,18 @@ _INJECTION_PATTERNS = [
 _APPROVAL_COMMAND_PATTERNS = [
     r"^\s*/?approve\b",
     r"\bapprove\s+ticket\s+#?tick_[a-z0-9]+\b",
+    r"\bapprove\s+ticket\s+#?\d+\b",
 ]
 
 _SECRET_REDACTION_PATTERNS = [
+    (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{25,}\b"), "[REDACTED_TELEGRAM_TOKEN]"),
+    (re.compile(r"\bbot\d{6,12}:[A-Za-z0-9_-]{25,}\b"), "[REDACTED_TELEGRAM_TOKEN]"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED_SLACK_TOKEN]"),
     (re.compile(r"\bxapp-\d-[A-Za-z0-9-]{10,}\b"), "[REDACTED_SLACK_APP_TOKEN]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{15,}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"\bAQ\.A[0-9A-Za-z_.-]{15,}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"postgresql(?:\+psycopg2)?://[^\s\"']+", re.IGNORECASE), "[REDACTED_DB_URL]"),
+    (re.compile(r"(?i)\b(?:TELEGRAM_BOT_TOKEN|SLACK_BOT_TOKEN|SLACK_APP_TOKEN|IMAP_APP_PASSWORD|GOOGLE_API_KEY|DATABASE_URL|AWS_SECRET_ACCESS_KEY)\s*[:=]\s*\S+"), "[REDACTED_ENV]"),
     (re.compile(r"(?i)(password|app_password|token|secret|api_key)\s*[:=]\s*\S+"), r"\1=[REDACTED]"),
 ]
 

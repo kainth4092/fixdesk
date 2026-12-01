@@ -73,3 +73,17 @@ Fixdesk uses `google-genai` (`3.6.x`) with `genai.Client(vertexai=True, project=
 
 ### 20. How does `cloud_index_allowed: false` protect private codebases when cloud backends are enabled?
 `projects.yaml` defaults `cloud_index_allowed: false` on every repository. Even when `VECTOR_BACKEND=gcp`, `LLM_BACKEND=vertexai`, or `EMBEDDING_BACKEND=vertexai` is enabled globally, `get_code_store()`, `index_project()`, `ask_codebase()`, and `generate_chunk_summary()` check `cfg.cloud_index_allowed` and refuse to send repository chunks, summaries, or embeddings to BigQuery or Vertex AI unless explicitly opted in (and still apply all 5 secret-filtering layers locally first).
+
+---
+
+### 21. Why does Fixdesk use Telegram long polling (`getUpdates`) instead of webhooks on EC2?
+Webhook integrations require exposing a public HTTPS endpoint, SSL certificates, and extra firewall/Nginx rules just to receive chat events. Outbound HTTP long polling (`TelegramAdapter` via `httpx` and `SlackAdapter` Socket Mode) initiates connections from inside the Docker container, works identically on a developer laptop behind NAT or an EC2 Docker Compose stack with zero extra open ports, and keeps all credentials isolated in `.env`.
+
+### 22. How do you prevent LLM hallucination or invalid categories during Support Desk classification?
+`classify_node` validates Gemini structured JSON responses against a strict Pydantic schema (`ClassificationDecision`: 7 fixed classes, bounded `confidence` `[0.0, 1.0]`, and `reason`). If validation raises a `ValidationError` or confidence falls below `SUPPORT_TRIAGE_THRESHOLD` (`0.65`), the ticket automatically routes to `triage_queue` with status `needs_triage` rather than guessing an automated fix.
+
+### 23. How do you prevent prompt-injection attacks arriving through Telegram, Slack, or Email?
+Every external channel enforces four gates in `backend/support/service.py` and `security.py`: (1) fail-closed allowlists from `.env`, (2) deduplication + per-sender hourly rate limiting, (3) `detect_untrusted_injection()` which wraps untrusted text as data-only and flags injection/SQL-drop/secret-dump/`approve ticket` commands immediately into `status='flagged'` with zero downstream execution, and (4) `sanitize_channel_reply()` which strips tokens, DB URLs, raw SQL, and tracebacks from every reply.
+
+### 24. How are follow-up developer replies handled in Telegram/Email/Slack without duplicate tickets?
+Each inbound payload generates both a unique `external_message_id` (used for strict idempotent deduplication via a unique `(channel, external_message_id)` index) and a stable `thread_id` (Slack `channel:thread_ts`, Email `In-Reply-To`/`References` root, or Telegram `chat_id:topic_id` / `reply_to_message_id`, including replies to the bot's own reply IDs stored in `channel_metadata`). Clean follow-up messages append to `thread_followups` and log `THREAD_FOLLOWUP` in `audit_log` under the existing ticket.

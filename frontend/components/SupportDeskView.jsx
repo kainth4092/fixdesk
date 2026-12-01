@@ -16,6 +16,8 @@ export default function SupportDeskView({
 }) {
   const [tickets, setTickets] = useState([]);
   const [channels, setChannels] = useState([]);
+  const [isLoadingChannels, setIsLoadingChannels] = useState(false);
+  const [channelsError, setChannelsError] = useState(null);
   const [togglingChannelId, setTogglingChannelId] = useState(null);
   const [selectedTicketId, setSelectedTicketId] = useState(null);
   const [selectedTicket, setSelectedTicket] = useState(null);
@@ -38,20 +40,26 @@ export default function SupportDeskView({
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [customSender, setCustomSender] = useState("Client Operator");
   const [customEmail, setCustomEmail] = useState("client@company.com");
-  const [customChannel, setCustomChannel] = useState("simulated");
+  const [customChannel, setCustomChannel] = useState("telegram");
+  const [customChannelLabel, setCustomChannelLabel] = useState("");
   const [customMessage, setCustomMessage] = useState("");
 
   const knownIdsRef = useRef(new Set());
 
   const fetchChannels = async () => {
+    setIsLoadingChannels(true);
+    setChannelsError(null);
     try {
       const res = await fetch(`${API_BASE}/support/channels`);
-      if (res.ok) {
-        const data = await res.json();
-        setChannels(data.channels || []);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} while loading channels`);
       }
-    } catch {
-      // Channels remain empty if backend is down
+      const data = await res.json();
+      setChannels(data.channels || []);
+    } catch (e) {
+      setChannelsError(e.message || "Could not load channel workers.");
+    } finally {
+      setIsLoadingChannels(false);
     }
   };
 
@@ -417,6 +425,9 @@ export default function SupportDeskView({
       {/* Channels Panel */}
       <ChannelStatus
         channels={channels}
+        isLoading={isLoadingChannels}
+        error={channelsError}
+        onRetry={fetchChannels}
         togglingChannelId={togglingChannelId}
         onToggleChannel={handleToggleChannel}
       />
@@ -493,14 +504,35 @@ export default function SupportDeskView({
                     onChange={(e) => setCustomChannel(e.target.value)}
                     className="w-full px-2.5 py-1.5 rounded-xs border border-grid bg-paper text-xs text-ink font-mono focus:outline-none"
                   >
+                    <option value="telegram">Telegram</option>
                     <option value="simulated">Simulated</option>
                     <option value="slack">Slack</option>
                     <option value="email">Email</option>
                     <option value="webhook">Webhook</option>
                     <option value="teams">Microsoft Teams</option>
+                    <option value="custom">Custom label...</option>
                   </select>
                 </div>
               </div>
+
+              {customChannel === "custom" && (
+                <div>
+                  <label
+                    htmlFor="sim-channel-custom"
+                    className="block font-mono text-[10px] font-bold uppercase tracking-wider text-muted mb-1"
+                  >
+                    Custom Channel Label
+                  </label>
+                  <input
+                    id="sim-channel-custom"
+                    type="text"
+                    value={customChannelLabel}
+                    onChange={(e) => setCustomChannelLabel(e.target.value)}
+                    placeholder="e.g. discord, pagerduty, mobile-app"
+                    className="w-full px-2.5 py-1.5 rounded-xs border border-grid bg-paper text-xs text-ink font-mono focus:outline-none"
+                  />
+                </div>
+              )}
 
               <div>
                 <label
@@ -544,7 +576,10 @@ export default function SupportDeskView({
                     sender: customSender,
                     client_email: customEmail,
                     sender_email: customEmail,
-                    channel: customChannel,
+                    channel:
+                      customChannel === "custom"
+                        ? (customChannelLabel || "custom").trim().toLowerCase()
+                        : customChannel,
                     message: customMessage.trim(),
                   })
                 }

@@ -1,11 +1,12 @@
 "use client";
 
 import React from "react";
-import { Mail, Hash, Globe, Terminal, Users } from "lucide-react";
+import { Mail, Hash, Globe, Terminal, Users, Send } from "lucide-react";
 import { formatRelativeAge } from "../lib/formatters";
 import Stamp from "./Stamp";
 
 const CHANNEL_MAP = {
+  telegram: { label: "Telegram", Icon: Send },
   email: { label: "Email", Icon: Mail },
   slack: { label: "Slack", Icon: Hash },
   teams: { label: "Teams", Icon: Users },
@@ -15,16 +16,25 @@ const CHANNEL_MAP = {
 };
 
 const CATEGORY_MAP = {
+  frontend_bug: { label: "UI BUG", colorVar: "var(--seal-red-ink)", borderVar: "var(--seal-red)" },
+  backend_bug: { label: "BE BUG", colorVar: "var(--seal-red-ink)", borderVar: "var(--seal-red)" },
+  api_issue: { label: "API", colorVar: "var(--amber-ink)", borderVar: "var(--amber)" },
   code_bug: { label: "BUG", colorVar: "var(--seal-red-ink)", borderVar: "var(--seal-red)" },
   data_issue: { label: "DATA", colorVar: "var(--route-data-ink)", borderVar: "var(--route-data)" },
+  deploy_request: { label: "DEPLOY", colorVar: "var(--route-docs-ink)", borderVar: "var(--route-docs)" },
   question: { label: "DOCS", colorVar: "var(--route-docs-ink)", borderVar: "var(--route-docs)" },
   security_flagged: { label: "SEC", colorVar: "var(--seal-red-ink)", borderVar: "var(--seal-red)" },
+  other: { label: "OTHER", colorVar: "var(--muted)", borderVar: "var(--grid-strong)" },
   feature_request: { label: "REQ", colorVar: "var(--muted)", borderVar: "var(--grid-strong)" },
 };
 
 export function getChannelInfo(channel) {
   const key = (channel || "webhook").toLowerCase().trim();
-  return CHANNEL_MAP[key] || CHANNEL_MAP.webhook;
+  if (CHANNEL_MAP[key]) return CHANNEL_MAP[key];
+  return {
+    label: key ? key.charAt(0).toUpperCase() + key.slice(1) : "Webhook",
+    Icon: Globe,
+  };
 }
 
 export default function Strip({
@@ -43,12 +53,17 @@ export default function Strip({
     ? "applied"
     : ticket.status === "fix_ready"
     ? "needs_review"
+    : ticket.status === "needs_triage"
+    ? "needs_triage"
+    : ticket.status === "queued"
+    ? "queued"
     : ticket.status === "rejected"
     ? "rejected"
     : ticket.status === "investigating"
     ? "investigating"
     : "new";
 
+  const linkedCount = Array.isArray(ticket.linked_code) ? ticket.linked_code.length : 0;
   const sender = ticket.client_name || ticket.sender_name || ticket.sender || "Operator";
   const summary = ticket.title || ticket.issue || ticket.message || "Support ticket";
   const age = formatRelativeAge(ticket.created_at || ticket.updated_at);
@@ -94,6 +109,21 @@ export default function Strip({
       <div className="font-sans text-xs font-medium text-ink leading-snug line-clamp-2 break-words">
         {summary}
       </div>
+
+      {(ticket.routed_agent || linkedCount > 0) && (
+        <div className="flex flex-wrap items-center gap-1.5 font-mono text-[9.5px] text-muted">
+          {ticket.routed_agent && (
+            <span className="px-1.5 py-0 rounded-xs border border-grid bg-paper text-ink truncate max-w-[140px]">
+              {String(ticket.routed_agent).replace(/_/g, " ")}
+            </span>
+          )}
+          {linkedCount > 0 && (
+            <span className="px-1.5 py-0 rounded-xs border border-grid bg-sunken text-ink tabular-mono">
+              {linkedCount} file{linkedCount === 1 ? "" : "s"}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Fixed Field Row 2: Channel · Sender · Age */}
       <div className="pt-1.5 border-t border-grid/70 flex items-center justify-between gap-2 min-w-0">

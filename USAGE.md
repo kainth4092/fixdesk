@@ -109,15 +109,18 @@ Once your CSV and documents are ingested, you can ask queries through the chat c
 
 ---
 
-## 5. Support Desk Live Communication Channels (Email, Slack, Teams)
+## 5. Support Desk Channels & Specialist Routing (Phase 2)
 
-The Support Desk accepts incident messages not only from the **`+ Simulate Client`** modal, but also automatically from live communication channels configured in `.env`:
+The Support Desk accepts developer and client messages from the **`+ Simulate Client`** modal (where you can type any message and choose **Telegram**, **Slack**, **Email**, **Simulated**, **Webhook**, or a custom channel label) and from live communication workers configured in `.env`:
 
 | Channel | Transport | Required `.env` Variables |
 | :--- | :--- | :--- |
-| **Email** | IMAP Polling (30s) + SMTP Reply | `IMAP_HOST`, `IMAP_USER`, `IMAP_APP_PASSWORD`, `SMTP_HOST`, `SMTP_PORT`, `EMAIL_ALLOWED_SENDERS` |
-| **Slack** | Socket Mode (no public URL) | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_ALLOWED_CHANNELS` |
+| **Telegram** *(Primary Live)* | Outbound HTTP Long Polling (`getUpdates`, no inbound port needed) | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USERS` (and optional `TELEGRAM_ALLOWED_CHATS`) |
+| **Email** *(Optional)* | IMAP Polling (30s) + SMTP Reply | `IMAP_HOST`, `IMAP_USER`, `IMAP_APP_PASSWORD`, `SMTP_HOST`, `SMTP_PORT`, `EMAIL_ALLOWED_SENDERS` |
+| **Slack** *(Optional)* | Socket Mode (no public URL) | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_ALLOWED_CHANNELS` |
 | **Microsoft Teams** | Stub (Admin setup required) | See [TEAMS_SETUP.md](docs/TEAMS_SETUP.md) |
+
+- **Automatic Specialist Routing & Codebase RAG**: Inbound messages are normalized (HTML stripped, length capped, `target_project` resolved from `projects.yaml`), classified via structured schema (`frontend_bug`, `backend_bug`, `api_issue`, `data_issue`, `deploy_request`, `question`, `other`), routed to the matching specialist agent, enriched with `file:line` citations from Phase 1 Code RAG, grouped cleanly by thread ID on follow-up replies, and answered directly in the originating thread. Low-confidence tickets pause in `needs_triage`.
 
 - **Automatic Startup**: Running the FastAPI backend (`uvicorn backend.main:app --host 0.0.0.0 --port 8000` or `make start-backend`) automatically starts workers for configured channels and logs `"skipped"` for unconfigured ones.
 - **Standalone Channels Worker Command**: You can also start the background listeners independently with:

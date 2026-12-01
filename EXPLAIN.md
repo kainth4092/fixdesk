@@ -49,3 +49,14 @@ Fixdesk keeps all interactive compute (Next.js UI, FastAPI, LangGraph, MCP tools
 - **Analytics & Support Sandbox (`STORAGE_BACKEND=gcp`)**: `BigQuerySalesStore` loads Parquet into `fixdesk.sales`, isolates Support Desk previews inside `fixdesk_sandbox.sales_sandbox`, enforces single-`SELECT` + `LIMIT <= 100` + dry-run byte checks + `BQ_MAX_BYTES_BILLED`, and keeps `support_tickets`/`audit_log` safely in local PostgreSQL.
 - **AI & Embeddings (`LLM_BACKEND=vertexai`, `EMBEDDING_BACKEND=vertexai`)**: Authenticates strictly via ADC (`google.auth.default()`, blocking service-account JSON key files), applies exponential backoff retries, and enforces daily request/token limits in `data/.budget_state.json`.
 - **Vector Search & Codebase Privacy (`VECTOR_BACKEND=gcp`)**: `BigQueryVectorStore` stores 768-D `ARRAY<FLOAT64>` vectors and queries with `VECTOR_SEARCH(..., distance_type => 'COSINE')`, while `cloud_index_allowed: false` in `projects.yaml` guarantees private codebases never leave the laptop unless explicitly enabled.
+
+---
+
+## 5. Phase 2: Developer Channel Intake & Specialist Router
+
+Support Desk now turns incoming messages from **Telegram (outbound long polling via `getUpdates`)**, optional **Slack Socket Mode**, **Email (IMAP/SMTP)**, or the **`+ Simulate Client`** modal into structured, code-aware tickets:
+
+1. **Normalization (`backend/support/adapters.py`)**: Strips HTML/script tags safely while saving the untouched `raw_message` for auditability, extracts attachment metadata, caps message length (`MAX_CHANNEL_MESSAGE_CHARS`), and maps the message to a registered codebase (`target_project`) from `projects.yaml`.
+2. **Structured Classification (`backend/agent/support_nodes.py`)**: Uses Pydantic-validated JSON schema output (`ClassificationDecision`) to label tickets as `frontend_bug`, `backend_bug`, `api_issue`, `data_issue`, `deploy_request`, `question`, or `other` with a confidence score and 1-sentence reason. Any uncertain score (`< 0.65`) or malformed output moves safely to `needs_triage` instead of guessing fixes.
+3. **Specialist Routing & Phase 1 Code RAG (`backend/agent/support_rag.py`)**: Routes tickets to scoped specialist LangGraph nodes (`frontend_agent`, `backend_api_agent`, `data_agent`, `deploy_agent`, `question_agent`) and attaches top cited `file:line` chunks plus a suspected-area summary from `project_init.retriever` (respecting both `STORAGE_BACKEND=local` and `gcp`).
+4. **Thread Grouping & Channel Security (`backend/support/service.py`, `security.py`)**: Deduplicates by `(channel, external_message_id)`, groups clean follow-up replies in the same thread (`thread_followups`), blocks prompt-injection / `.env` extraction / channel-approval commands (`approve ticket ...`), redacts Telegram/Slack/API tokens and raw SQL from all replies, and locks fix approvals strictly inside the Web UI.

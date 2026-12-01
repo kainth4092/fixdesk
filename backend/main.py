@@ -482,7 +482,9 @@ class SupportMessageRequest(BaseModel):
     sender: Optional[str] = Field(None, description="Alias for client_name")
     client_email: Optional[str] = Field(None, description="Client email address")
     sender_email: Optional[str] = Field(None, description="Alias for client_email")
-    channel: Optional[str] = Field("webhook", description="Channel origin (webhook, slack, teams)")
+    channel: Optional[str] = Field("webhook", description="Channel origin (telegram, slack, email, teams, simulated, webhook, or custom label)")
+    target_project: Optional[str] = Field(None, description="Optional target codebase slug from projects.yaml")
+    thread_id: Optional[str] = Field(None, description="Optional thread identifier to group follow-ups")
 
     def get_client_name(self) -> str:
         return self.client_name or self.sender or "Client User"
@@ -541,7 +543,9 @@ def create_support_message_endpoint(payload: SupportMessageRequest):
             message=payload.message,
             client_name=payload.get_client_name(),
             client_email=payload.get_client_email(),
-            channel=payload.channel or "webhook"
+            channel=payload.channel or "webhook",
+            target_project=payload.target_project,
+            thread_id=payload.thread_id,
         )
         return ticket
     except ChannelPermissionError as pe:

@@ -41,6 +41,9 @@ function ChannelStateBadge({ status }) {
 
 export default function ChannelStatus({
   channels = [],
+  isLoading = false,
+  error = null,
+  onRetry = null,
   togglingChannelId = null,
   onToggleChannel = () => {},
 }) {
@@ -59,12 +62,29 @@ export default function ChannelStatus({
         </span>
       </div>
 
-      {channels.length === 0 ? (
+      {error ? (
+        <div className="p-3 rounded-xs border border-seal bg-seal-tint flex items-center justify-between gap-2 font-mono text-xs text-seal-ink">
+          <span>Channel telemetry unavailable: {error}</span>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="px-2 py-1 rounded-xs border border-seal bg-paper text-ink font-bold cursor-pointer"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      ) : isLoading && channels.length === 0 ? (
         <div className="py-3 font-mono text-xs text-muted">
-          No channel telemetry loaded yet.
+          Loading channel workers...
+        </div>
+      ) : channels.length === 0 ? (
+        <div className="py-3 font-mono text-xs text-muted">
+          No channel workers configured yet.
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
           {channels.map((ch) => {
             const { Icon } = getChannelInfo(ch.id);
             const isToggling = togglingChannelId === ch.id;

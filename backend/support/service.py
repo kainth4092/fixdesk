@@ -30,7 +30,7 @@ from mcp_server.support_tools import get_db_connection
 logger = logging.getLogger("support_service")
 logger.setLevel(logging.INFO)
 
-LIVE_EXTERNAL_CHANNELS = {"email", "slack"}
+LIVE_EXTERNAL_CHANNELS = {"telegram", "email", "slack"}
 _SCHEMA_MIGRATED = False
 
 
@@ -44,7 +44,7 @@ class RateLimitExceededError(ValueError):
 
 def ensure_support_channel_columns(force: bool = False) -> None:
     """
-    Idempotently ensures channel, threading, dedupe, and flagging columns/indexes
+    Idempotently ensures channel, threading, dedupe, routing, and Code RAG columns/indexes
     exist on support_tickets for existing databases.
     """
     global _SCHEMA_MIGRATED
@@ -64,7 +64,16 @@ def ensure_support_channel_columns(force: bool = False) -> None:
             "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS channel_metadata JSONB DEFAULT '{}'::jsonb;",
             "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS is_flagged BOOLEAN NOT NULL DEFAULT FALSE;",
             "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS flag_reason TEXT;",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS target_project VARCHAR(128) NOT NULL DEFAULT 'fixdesk';",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS raw_message TEXT;",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS classification_reason TEXT;",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS routed_agent VARCHAR(64);",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS suspected_area TEXT;",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS linked_code JSONB DEFAULT '[]'::jsonb;",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS attachments JSONB DEFAULT '[]'::jsonb;",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS thread_followups JSONB DEFAULT '[]'::jsonb;",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_support_tickets_channel_ext_id ON support_tickets(channel, external_message_id) WHERE external_message_id IS NOT NULL;",
+            "CREATE INDEX IF NOT EXISTS idx_support_tickets_channel_thread ON support_tickets(channel, thread_id) WHERE thread_id IS NOT NULL;",
             "CREATE INDEX IF NOT EXISTS idx_support_tickets_sender_rate ON support_tickets(channel, sender_id, created_at);",
         ]
         for stmt in ddl_statements:
@@ -116,21 +125,82 @@ def _dispatch_channel_reply(
         return False
 
     try:
-        return bool(adapter.send_reply(thread_id=thread_id, text=safe_text, metadata=meta))
+        ok = bool(adapter.send_reply(thread_id=thread_id, text=safe_text, metadata=meta))
+        reply_msg_id = str(meta.get("last_reply_message_id") or "").strip()
+        if ok and reply_msg_id and ticket.get("id"):
+            _record_bot_reply_id(ticket["id"], meta, reply_msg_id)
+        return ok
     except Exception as e:
         logger.error(f"Error sending reply on {channel}: {redact_secrets(str(e))}")
         return False
 
 
+def _record_bot_reply_id(ticket_id: str, meta: Dict[str, Any], reply_msg_id: str) -> None:
+    """Persist outbound bot message IDs inside channel_metadata so user replies to bot messages group cleanly."""
+    conn = None
+    try:
+        existing_ids = list(meta.get("bot_reply_ids") or [])
+        if reply_msg_id in existing_ids:
+            return
+        existing_ids.append(reply_msg_id)
+        updated_meta = {**meta, "bot_reply_ids": existing_ids[-20:]}
+        conn = get_db_connection(readonly=False)
+        conn.autocommit = True
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE support_tickets SET channel_metadata = %s WHERE id = %s;",
+            (json.dumps(updated_meta, default=str), ticket_id),
+        )
+        cur.close()
+    except Exception:
+        pass
+    finally:
+        if conn:
+            conn.close()
+
+
+def _format_cited_files(linked_code: Any) -> str:
+    if isinstance(linked_code, str):
+        try:
+            linked_code = json.loads(linked_code)
+        except Exception:
+            linked_code = []
+    paths: List[str] = []
+    for item in (linked_code or []):
+        if isinstance(item, dict):
+            val = str(item.get("citation") or item.get("file_path") or "").strip()
+            if val:
+                paths.append(redact_secrets(val))
+    return ", ".join(paths[:4]) if paths else "None found in indexed codebase"
+
+
 def _format_post_triage_reply(ticket: Dict[str, Any]) -> str:
-    """Builds a concise, secret-free, SQL-free summary reply after triage/sandbox test."""
+    """Builds a concise, secret-free, SQL-free summary reply after triage/routing."""
     ticket_id = ticket.get("id")
     status_val = ticket.get("status")
+    classification = ticket.get("classification") or "other"
+    confidence_pct = int(round(float(ticket.get("confidence") or 0.0) * 100))
+    routed_agent = ticket.get("routed_agent") or "triage_queue"
+    files_str = _format_cited_files(ticket.get("linked_code"))
 
     if ticket.get("is_flagged"):
         return (
-            f"Ticket #{ticket_id} created and flagged for security review. "
-            "No automated actions were run."
+            f"Ticket #{ticket_id} created and flagged for manual security review. "
+            "No automated actions were executed."
+        )
+
+    if status_val == "needs_triage":
+        return (
+            f"Ticket #{ticket_id} created. Classification: {classification} ({confidence_pct}% confidence). "
+            f"Routed to: {routed_agent}. Relevant files: {files_str}. "
+            "Next state: needs_triage — waiting for human operator review in Support Desk."
+        )
+
+    if status_val == "queued":
+        return (
+            f"Ticket #{ticket_id} created. Classification: {classification} ({confidence_pct}% confidence). "
+            f"Routed to: {routed_agent}. Relevant files: {files_str}. "
+            "Next state: queued — deployment request recorded (automated deploy disabled)."
         )
 
     if status_val == "fix_ready":
@@ -140,17 +210,28 @@ def _format_post_triage_reply(ticket: Dict[str, Any]) -> str:
                 inv = json.loads(inv)
             except Exception:
                 inv = {}
-        finding = inv.get("root_cause") or f"Diagnosed {ticket.get('classification', 'issue').replace('_', ' ')}."
+        finding = inv.get("root_cause") or f"Diagnosed {classification.replace('_', ' ')}."
         return (
-            f"Ticket #{ticket_id}: {finding} "
-            "Proposed fix passed sandbox testing and is ready, waiting for approval in the Support Desk UI."
+            f"Ticket #{ticket_id} created. Classification: {classification} ({confidence_pct}% confidence) -> {routed_agent}. "
+            f"Summary: {finding} "
+            f"Next state: fix_ready — sandbox test passed, waiting for approval in the Support Desk UI."
+        )
+
+    if status_val == "investigating":
+        return (
+            f"Ticket #{ticket_id} created. Classification: {classification} ({confidence_pct}% confidence). "
+            f"Routed to: {routed_agent}. Relevant files: {files_str}. "
+            "Next state: investigating — engineering context attached in Support Desk."
         )
 
     reply = (ticket.get("reply_message") or "").strip()
     if reply:
-        return f"Ticket #{ticket_id}: {reply}"
+        return f"Ticket #{ticket_id} ({classification}, {confidence_pct}% -> {routed_agent}). {reply}"
 
-    return f"Ticket #{ticket_id} logged ({status_val})."
+    return (
+        f"Ticket #{ticket_id} logged ({classification}, {confidence_pct}% -> {routed_agent}). "
+        f"Relevant files: {files_str}. Next state: {status_val}."
+    )
 
 
 def _to_normalized(
@@ -241,6 +322,8 @@ def ingest_channel_message(
         # Untrusted text inspection for prompt injection / destructive SQL / bypass attempts
         flag_reason = detect_untrusted_injection(msg.text)
         client_email = msg.sender_email or f"{sender_key}@{msg.channel}.local"
+        raw_message_val = redact_secrets(msg.raw_text or msg.text)
+        scrubbed_text = redact_secrets(msg.text)
 
         if flag_reason:
             safe_reply = (
@@ -250,12 +333,13 @@ def ingest_channel_message(
             cur.execute(
                 """
                 INSERT INTO support_tickets (
-                    id, client_name, client_email, sender_id, channel, message,
-                    status, classification, confidence, reply_message,
+                    id, client_name, client_email, sender_id, channel, target_project,
+                    message, raw_message, status, classification, confidence,
+                    classification_reason, routed_agent, attachments, reply_message,
                     external_message_id, thread_id, thread_url, channel_metadata,
                     is_flagged, flag_reason
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, 'flagged', 'security_flagged', 1.000, %s, %s, %s, %s, %s, TRUE, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'flagged', 'security_flagged', 1.000, %s, 'security_guard', %s, %s, %s, %s, %s, %s, TRUE, %s)
                 RETURNING *;
                 """,
                 (
@@ -264,7 +348,11 @@ def ingest_channel_message(
                     client_email,
                     sender_key,
                     msg.channel,
-                    msg.text,
+                    msg.target_project or "fixdesk",
+                    scrubbed_text,
+                    raw_message_val,
+                    flag_reason,
+                    json.dumps(msg.attachments or [], default=str),
                     safe_reply,
                     msg.external_message_id,
                     msg.thread_id,
@@ -291,14 +379,92 @@ def ingest_channel_message(
                 _dispatch_channel_reply(flagged_ticket, safe_reply, adapter=resolved_adapter)
             return get_support_ticket(ticket_id) or flagged_ticket
 
+        # Group clean follow-up messages arriving on an active matching channel thread
+        reply_to_id = str((msg.metadata or {}).get("reply_to_message_id") or "").strip()
+        chat_id = str((msg.metadata or {}).get("chat_id") or "").strip()
+        parent_row = None
+        if msg.thread_id:
+            cur.execute(
+                """
+                SELECT id, thread_followups, thread_id, channel_metadata
+                FROM support_tickets
+                WHERE channel = %s AND thread_id = %s AND is_flagged = FALSE
+                ORDER BY created_at ASC LIMIT 1;
+                """,
+                (msg.channel, msg.thread_id),
+            )
+            parent_row = cur.fetchone()
+        if not parent_row and reply_to_id and chat_id:
+            cur.execute(
+                """
+                SELECT id, thread_followups, thread_id, channel_metadata
+                FROM support_tickets
+                WHERE channel = %s
+                  AND is_flagged = FALSE
+                  AND channel_metadata->>'chat_id' = %s
+                  AND (channel_metadata->'bot_reply_ids') ? %s
+                ORDER BY created_at ASC LIMIT 1;
+                """,
+                (msg.channel, chat_id, reply_to_id),
+            )
+            parent_row = cur.fetchone()
+
+        if parent_row:
+            parent_id = parent_row["id"]
+            existing_followups = parent_row.get("thread_followups") or []
+            if isinstance(existing_followups, str):
+                try:
+                    existing_followups = json.loads(existing_followups)
+                except Exception:
+                    existing_followups = []
+            existing_followups.append(
+                {
+                    "external_message_id": msg.external_message_id,
+                    "sender_id": sender_key,
+                    "sender_name": msg.sender_name,
+                    "text": scrubbed_text,
+                    "raw_text": raw_message_val,
+                    "attachments": msg.attachments or [],
+                    "timestamp": msg.timestamp,
+                }
+            )
+            cur.execute(
+                """
+                UPDATE support_tickets
+                SET thread_followups = %s,
+                    updated_at = NOW()
+                WHERE id = %s;
+                """,
+                (json.dumps(existing_followups, default=str), parent_id),
+            )
+            cur.execute(
+                """
+                INSERT INTO audit_log (ticket_id, action, performed_by, details)
+                VALUES (%s, 'THREAD_FOLLOWUP', %s, %s);
+                """,
+                (
+                    parent_id,
+                    f"{msg.channel}:{sender_key}",
+                    json.dumps({"message": scrubbed_text[:160], "external_message_id": msg.external_message_id}),
+                ),
+            )
+            cur.close()
+            parent_ticket = get_support_ticket(parent_id) or {"id": parent_id, "channel": msg.channel, "thread_id": msg.thread_id, "channel_metadata": msg.metadata}
+            parent_ticket["_grouped_followup"] = True
+            if notify_on_channel and is_external:
+                followup_reply = f"Follow-up added to existing ticket #{parent_id} (status: {parent_ticket.get('status')})."
+                _dispatch_channel_reply(parent_ticket, followup_reply, adapter=resolved_adapter)
+            return parent_ticket
+
         # Insert clean ticket into PostgreSQL
         cur.execute(
             """
             INSERT INTO support_tickets (
-                id, client_name, client_email, sender_id, channel, message, status,
+                id, client_name, client_email, sender_id, channel, target_project,
+                message, raw_message, attachments, status,
                 external_message_id, thread_id, thread_url, channel_metadata
             )
-            VALUES (%s, %s, %s, %s, %s, %s, 'new', %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'new', %s, %s, %s, %s)
             RETURNING *;
             """,
             (
@@ -307,7 +473,10 @@ def ingest_channel_message(
                 client_email,
                 sender_key,
                 msg.channel,
-                msg.text,
+                msg.target_project or "fixdesk",
+                scrubbed_text,
+                raw_message_val,
+                json.dumps(msg.attachments or [], default=str),
                 msg.external_message_id,
                 msg.thread_id,
                 msg.thread_url,
@@ -324,7 +493,7 @@ def ingest_channel_message(
             (
                 ticket_id,
                 f"client:{client_email}",
-                json.dumps({"channel": msg.channel, "message": msg.text[:100]}),
+                json.dumps({"channel": msg.channel, "target_project": msg.target_project or "fixdesk", "message": scrubbed_text[:100]}),
             ),
         )
         cur.close()
@@ -333,17 +502,18 @@ def ingest_channel_message(
         if notify_on_channel and is_external:
             _dispatch_channel_reply(
                 created_ticket,
-                f"Ticket #{ticket_id} created. Investigating your request now...",
+                f"Ticket #{ticket_id} created for {msg.target_project or 'fixdesk'}. Classifying and checking code context...",
                 adapter=resolved_adapter,
             )
 
-        # Execute existing LangGraph support workflow (untouched approval gate & sandbox)
+        # Execute LangGraph triage, specialist routing, Code RAG linking, and HITL gate
         initial_state = {
             "ticket_id": ticket_id,
             "client_name": msg.sender_name,
             "client_email": client_email,
             "channel": msg.channel,
-            "message": msg.text,
+            "target_project": msg.target_project or "fixdesk",
+            "message": scrubbed_text,
             "retry_count": 0,
             "trace": [],
         }
@@ -371,17 +541,32 @@ def submit_support_message(
     client_name: str = "Client User",
     client_email: str = "client@example.com",
     channel: str = "webhook",
+    target_project: Optional[str] = None,
+    thread_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Backwards-compatible wrapper used by /support/messages and tests.
     Routes through the unified ingest_channel_message pipeline.
     """
+    from backend.support.adapters import normalize_message_text
+    from project_init.config import resolve_target_project
+
+    ch = (channel or "webhook").strip().lower()
+    clean_text, original_raw, _ = normalize_message_text(message)
+    resolved_proj = resolve_target_project(
+        channel=ch,
+        text=clean_text,
+        explicit_project=target_project,
+    )
     normalized = NormalizedChannelMessage(
         sender_name=client_name or "Client User",
         sender_id=(client_email or client_name or "client").lower(),
         sender_email=client_email or "client@example.com",
-        channel=(channel or "webhook").lower(),
-        text=message,
+        channel=ch,
+        text=clean_text,
+        raw_text=original_raw,
+        thread_id=thread_id,
+        target_project=resolved_proj,
         timestamp=datetime.utcnow().isoformat(),
     )
     return ingest_channel_message(normalized, enforce_allowlist=False, notify_on_channel=False)
@@ -398,9 +583,11 @@ def list_support_tickets() -> List[Dict[str, Any]]:
         conn = get_db_connection(readonly=True)
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute("""
-            SELECT id, client_name, client_email, sender_id, channel, message, status,
-                   classification, confidence, approval_token, thread_id, thread_url,
-                   is_flagged, flag_reason, created_at, updated_at
+            SELECT id, client_name, client_email, sender_id, channel, target_project,
+                   message, status, classification, confidence, classification_reason,
+                   routed_agent, suspected_area, linked_code, attachments, thread_followups,
+                   approval_token, thread_id, thread_url, is_flagged, flag_reason,
+                   created_at, updated_at
             FROM support_tickets
             ORDER BY created_at DESC;
         """)

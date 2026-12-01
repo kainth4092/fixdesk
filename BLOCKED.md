@@ -32,6 +32,7 @@ Real channel listeners are implemented and ready to start automatically with the
 
 | Channel | Current UI Status | Missing `.env` Credentials / Action Needed | Setup Guide |
 | :--- | :--- | :--- | :--- |
+| **Telegram (Primary Live)** | `Not configured` | Set `TELEGRAM_BOT_TOKEN` (from `@BotFather`) and `TELEGRAM_ALLOWED_USERS` (numeric user ID or `@username`) in `.env` | [docs/CHANNELS_SETUP.md](docs/CHANNELS_SETUP.md#telegram) |
 | **Email (IMAP/SMTP)** | `Not configured` | Set `IMAP_HOST`, `IMAP_USER`, `IMAP_APP_PASSWORD` (Gmail App Password), `SMTP_HOST`, `SMTP_PORT`, and `EMAIL_ALLOWED_SENDERS` in `.env` | [docs/CHANNELS_SETUP.md](docs/CHANNELS_SETUP.md) |
 | **Slack (Socket Mode)** | `Not configured` | Set `SLACK_BOT_TOKEN` (`xoxb-...`), `SLACK_APP_TOKEN` (`xapp-...`), and `SLACK_ALLOWED_CHANNELS` in `.env` | [docs/CHANNELS_SETUP.md](docs/CHANNELS_SETUP.md) |
 | **Microsoft Teams** | `Not configured` (Stub) | Requires Microsoft 365 / Azure tenant admin to register an Azure Bot, approve Entra ID permissions, and provide a public HTTPS messaging endpoint | [docs/TEAMS_SETUP.md](docs/TEAMS_SETUP.md) |

@@ -6,6 +6,15 @@ projects:
     local_path: .
     default_branch: main
     cloud_index_allowed: false
+    channels:
+      telegram:
+        - "*"
+      slack:
+        - "*"
+      email:
+        - "*"
+      webhook:
+        - "*"
     include:
       - "**/*.py"
       - "**/*.js"

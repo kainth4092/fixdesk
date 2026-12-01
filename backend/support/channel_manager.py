@@ -37,6 +37,12 @@ class ChannelManager:
     """Thread-safe lifecycle & telemetry manager for Support Desk channel workers."""
 
     CHANNEL_METADATA = {
+        "telegram": {
+            "id": "telegram",
+            "name": "Telegram",
+            "mode": "Long Polling",
+            "docs_hint": "docs/CHANNELS_SETUP.md#telegram",
+        },
         "email": {
             "id": "email",
             "name": "Email (IMAP/SMTP)",
@@ -150,7 +156,9 @@ class ChannelManager:
         def _runner() -> None:
             on_msg = lambda payload: self._handle_incoming(channel_id, payload)
             on_stat = lambda s, err=None: self._set_status(channel_id, s, err)
-            if channel_id == "email":
+            if channel_id == "telegram":
+                adapter.run_polling_loop(stop_ev, on_msg, on_stat)
+            elif channel_id == "email":
                 adapter.run_polling_loop(stop_ev, on_msg, on_stat)
             elif channel_id == "slack":
                 adapter.run_socket_loop(stop_ev, on_msg, on_stat)
@@ -198,7 +206,7 @@ class ChannelManager:
         for cid in self.CHANNEL_METADATA:
             self._refresh_config_flags(cid)
         with self._lock:
-            return [dict(self._state[cid]) for cid in ("email", "slack", "teams")]
+            return [dict(self._state[cid]) for cid in ("telegram", "email", "slack", "teams")]
 
 
 channel_manager = ChannelManager()

@@ -215,23 +215,36 @@ Company Markdown Documents (/docs)
 
 ```mermaid
 flowchart TD
-    Start([Client Problem Message]) --> Classify["1. Classify Node: data_issue / code_bug / question / feature_request"]
-    Classify --> Investigate["2. Investigate Node: Run Diagnostics & Profiling"]
-    Investigate --> Propose["3. Propose Fix Node: Generate SQL DML or Unified Diff"]
-    Propose --> TestFix["4. Test Fix Node: Execute on sales_sandbox"]
-    
-    TestFix --> CheckPass{"Passes Sandbox?"}
-    CheckPass -- "Failure & retries < 2" --> Propose
-    CheckPass -- "Failure & retries >= 2" --> HumanEscalate["Escalate to Human Support"]
-    CheckPass -- "Passes" --> AwaitApproval["5. Await Approval Node: Issue Token & Pause Graph"]
+    Start(["Channel Message: Telegram Polling / Simulate / Email / Slack"]) --> Safety{"Allowlist · Dedupe · Rate Limit · Injection Guard"}
+    Safety -- "Unauthorized / Limit" --> Reject["Reject & Log"]
+    Safety -- "Prompt Injection / Channel Approve Attempt" --> Flagged["Status: flagged · Zero Execution"]
+    Safety -- "Clean + Same Thread" --> Group["Append to thread_followups & Audit Log"]
+    Safety -- "Clean New Message" --> Normalize["Normalize HTML Strip · Cap Length · Target Project"]
 
-    AwaitApproval -.->|Checkpointer Pauses State| MemorySaver[("MemorySaver Checkpointer")]
-    
-    Operator([Human Operator / Frontend]) -->|POST /support/tickets/:id/approve + Token| ResumeAPI["Service Resumption"]
-    ResumeAPI -->|Resume Graph| ApplyFix["6. Apply Fix Node: Apply to Production sales"]
-    ApplyFix --> WriteAudit[("Write to audit_log Table")]
-    ApplyFix --> Notify["7. Notify Node: Format Slack/Teams/Webhook Response"]
-    Notify --> Done([Client Notified & Ticket Closed])
+    Normalize --> Classify["1. Classify Node: Gemini JSON Schema + Confidence Check"]
+    Classify -- "confidence < 0.65 or other" --> TriageNode["Triage Queue: needs_triage"]
+    Classify -- "frontend_bug" --> FrontendAgent["Frontend Agent (Code RAG)"]
+    Classify -- "backend_bug / api_issue" --> BackendAgent["Backend/API Agent (Code RAG)"]
+    Classify -- "code_bug (demo_target)" --> BackendAgent
+    Classify -- "data_issue" --> DataAgent["Data Agent (DQ Checks)"]
+    Classify -- "deploy_request" --> DeployAgent["Deploy Agent (Record Only -> queued)"]
+    Classify -- "question" --> QuestionAgent["Question Agent (Docs RAG + Code RAG)"]
+
+    DataAgent --> Propose["3. Propose Fix Node: SQL or Unified Diff"]
+    BackendAgent -- "legacy demo_target" --> Propose
+    QuestionAgent --> Propose
+    Propose --> TestFix["4. Test Fix Node: Execute on Sandbox (retries <= 2)"]
+    TestFix --> AwaitApproval["5. Await Approval Node: Web UI HITL Gate"]
+
+    AwaitApproval -.->|interrupt_before apply_fix| MemorySaver[("MemorySaver Checkpointer")]
+    Operator(["Logged-In Operator (Web UI Only)"]) -->|POST /support/tickets/:id/approve| ResumeAPI["Resume with approval_token"]
+    ResumeAPI --> ApplyFix["6. Apply Fix Node -> Write audit_log"]
+    ApplyFix --> Notify
+    FrontendAgent --> Notify["7. Notify Node: Plain-Text File Paths + Next State"]
+    BackendAgent -- "repo api_issue / backend_bug" --> Notify
+    DeployAgent --> Notify
+    TriageNode --> Notify
+    Notify --> Done(["Reply Sent in Original Channel & Thread"])
 ```
 
 ### Support Desk Sequence Diagram (Human-in-the-Loop)
