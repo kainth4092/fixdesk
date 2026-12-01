@@ -6,6 +6,21 @@ projects:
     local_path: .
     default_branch: main
     cloud_index_allowed: false
+    # Explicitly enabled as the single allowed repository for Coding Agent (`fix/*` branch PRs only).
+    is_practice_repo: true
+    allowed_repo: true
+    github_repo: "kainth4092/fixdesk"
+    test_commands:
+      - "python -m pytest -q --ignore=tests/test_zero_mock_guardrails.py"
+    protected_paths:
+      - ".env*"
+      - ".github/workflows/**"
+      - "backend/support/security.py"
+      - "project_init/security.py"
+      - "backend/coding_agent/policy.py"
+      - "infra/init.sql"
+    max_files_changed: 4
+    max_lines_changed: 120
     channels:
       telegram:
         - "*"

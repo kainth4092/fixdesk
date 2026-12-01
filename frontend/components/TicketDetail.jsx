@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import { X, Copy, Check, ExternalLink, ShieldAlert, FileCode2, MessageSquare } from "lucide-react";
+import { X, Copy, Check, ExternalLink, ShieldAlert, FileCode2, MessageSquare, GitBranch, GitPullRequest, Play } from "lucide-react";
 import Stamp from "./Stamp";
 import SqlBlock from "./SqlBlock";
 import DataTable from "./DataTable";
@@ -73,8 +73,11 @@ export default function TicketDetail({
   onClose = () => {},
   onApprove = () => {},
   onReject = () => {},
+  onRunCodingAgent = null,
   isApproving = false,
   isRejecting = false,
+  isRunningCodingAgent = false,
+  codingAgentError = null,
   stampAnimate = false,
 }) {
   const [confirmingApprove, setConfirmingApprove] = useState(false);
@@ -181,6 +184,17 @@ export default function TicketDetail({
   const linkedCode = Array.isArray(ticket?.linked_code) ? ticket.linked_code : [];
   const followups = Array.isArray(ticket?.thread_followups) ? ticket.thread_followups : [];
   const attachments = Array.isArray(ticket?.attachments) ? ticket.attachments : [];
+  const codingAgentRun =
+    ticket?.coding_agent_run && typeof ticket.coding_agent_run === "object"
+      ? ticket.coding_agent_run
+      : null;
+  const hasCodingRun = Boolean(
+    codingAgentRun &&
+      (codingAgentRun.status || codingAgentRun.branch_name || codingAgentRun.stop_reason || codingAgentRun.pr_url)
+  );
+  const canRunCodingAgent =
+    !isFlagged &&
+    ["frontend_bug", "backend_bug", "api_issue", "code_bug"].includes(ticket?.classification);
 
   return (
     <div
@@ -344,6 +358,180 @@ export default function TicketDetail({
                 ) : (
                   <div className="font-mono text-[11px] text-muted">
                     No relevant code chunks found in indexed codebase.
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Phase 3: Autonomous Coding Agent Trace & Pull Request */}
+            {(hasCodingRun || canRunCodingAgent || codingAgentError) && (
+              <section className="p-3.5 rounded-xs border border-grid bg-raised space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-grid">
+                  <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-bold uppercase tracking-wider text-muted">
+                    <GitPullRequest className="w-3.5 h-3.5 text-sage-ink" strokeWidth={1.6} />
+                    <span>Coding Agent (Branch &amp; PR)</span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {codingAgentRun?.status && (
+                      <span
+                        className={`px-2 py-0.5 rounded-xs border font-mono text-[10px] font-bold uppercase ${
+                          codingAgentRun.status === "pr_ready"
+                            ? "border-sage bg-sage-tint text-sage-ink"
+                            : codingAgentRun.status === "budget_exceeded"
+                            ? "border-amber bg-amber-tint text-amber-ink"
+                            : "border-seal bg-seal-tint text-seal-ink"
+                        }`}
+                      >
+                        {String(codingAgentRun.status).replace(/_/g, " ")}
+                      </span>
+                    )}
+                    {canRunCodingAgent && onRunCodingAgent && (
+                      <button
+                        type="button"
+                        disabled={isRunningCodingAgent}
+                        onClick={() => onRunCodingAgent(ticket.id, false)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xs border border-ink bg-ink text-paper font-mono text-[10px] font-bold uppercase tracking-wider hover:opacity-90 disabled:opacity-45 cursor-pointer"
+                      >
+                        <Play className="w-3 h-3" strokeWidth={1.8} />
+                        <span>{isRunningCodingAgent ? "Running..." : hasCodingRun ? "Re-run Coding Agent" : "Run Coding Agent"}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {isRunningCodingAgent && (
+                  <div className="p-2.5 rounded-xs border border-grid bg-paper font-mono text-xs text-muted">
+                    Creating isolated worktree, running test-first reproduction, patching, and preparing PR...
+                  </div>
+                )}
+
+                {(codingAgentError || codingAgentRun?.stop_reason) && (
+                  <div
+                    role="alert"
+                    className={`p-2.5 rounded-xs border font-mono text-[11px] leading-snug break-words ${
+                      codingAgentRun?.budget_stopped
+                        ? "border-amber bg-amber-tint text-amber-ink"
+                        : "border-seal bg-seal-tint text-seal-ink"
+                    }`}
+                  >
+                    {codingAgentError || codingAgentRun.stop_reason}
+                  </div>
+                )}
+
+                {!hasCodingRun && !isRunningCodingAgent && !codingAgentError && (
+                  <p className="font-mono text-[11px] text-muted">
+                    Not executed yet. Click Run Coding Agent (runs in an isolated fix/* worktree on the allowed repo only; never touches main).
+                  </p>
+                )}
+
+                {hasCodingRun && (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                      {codingAgentRun.branch_name && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-xs border border-grid bg-paper text-ink">
+                          <GitBranch className="w-3 h-3 text-route-data-ink" strokeWidth={1.6} />
+                          {codingAgentRun.branch_name}
+                        </span>
+                      )}
+                      {codingAgentRun.pr_label && (
+                        <span className="px-2 py-0.5 rounded-xs border border-grid bg-sunken text-ink">
+                          Label: {codingAgentRun.pr_label}
+                        </span>
+                      )}
+                      <span className="px-2 py-0.5 rounded-xs border border-grid bg-paper text-muted tabular-mono">
+                        Retries: {codingAgentRun.retries ?? 0}/2
+                      </span>
+                      {getSafeExternalUrl(codingAgentRun.pr_url) ? (
+                        <a
+                          href={getSafeExternalUrl(codingAgentRun.pr_url)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-xs border border-sage bg-sage-tint text-sage-ink font-bold underline"
+                        >
+                          <span>PR #{codingAgentRun.pr_number || ""}</span>
+                          <ExternalLink className="w-3 h-3" strokeWidth={1.6} />
+                        </a>
+                      ) : (
+                        codingAgentRun.pr_url && (
+                          <span className="px-2 py-0.5 rounded-xs border border-grid bg-sunken text-ink font-semibold">
+                            {codingAgentRun.pr_url}
+                          </span>
+                        )
+                      )}
+                    </div>
+
+                    {Array.isArray(codingAgentRun.files_read) && codingAgentRun.files_read.length > 0 && (
+                      <div className="font-mono text-[11px] text-muted">
+                        <span className="font-bold text-ink">Files read:</span>{" "}
+                        {codingAgentRun.files_read.join(", ")}
+                      </div>
+                    )}
+
+                    {Array.isArray(codingAgentRun.trace) && codingAgentRun.trace.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="font-mono text-[10px] font-bold uppercase text-muted">
+                          Agent Steps
+                        </div>
+                        <div className="border border-grid rounded-xs bg-paper divide-y divide-grid font-mono text-[10.5px]">
+                          {codingAgentRun.trace.map((st, idx) => (
+                            <div key={idx} className="px-2.5 py-1.5 flex items-start justify-between gap-2">
+                              <span className="font-bold uppercase text-ink shrink-0">{st.step}</span>
+                              <span className="text-muted break-words text-right">{st.summary}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {codingAgentRun.diff && <DiffViewer diffText={codingAgentRun.diff} />}
+
+                    {(codingAgentRun.baseline_test_output || codingAgentRun.final_test_output) && (
+                      <div className="grid grid-cols-1 gap-2">
+                        {codingAgentRun.baseline_test_output && (
+                          <div className="space-y-1">
+                            <div className="font-mono text-[10px] font-bold uppercase text-muted">
+                              Test-First Baseline ({codingAgentRun.baseline_test_passed ? "PASS" : "FAIL reproduced"})
+                            </div>
+                            <pre className="p-2.5 rounded-xs border border-grid bg-paper font-mono text-[11px] text-ink overflow-x-auto whitespace-pre-wrap break-words m-0">
+                              {codingAgentRun.baseline_test_output}
+                            </pre>
+                          </div>
+                        )}
+                        {codingAgentRun.final_test_output && (
+                          <div className="space-y-1">
+                            <div className="font-mono text-[10px] font-bold uppercase text-muted">
+                              Final Test Run ({codingAgentRun.final_test_passed ? "PASS" : "FAIL"})
+                            </div>
+                            <pre className="p-2.5 rounded-xs border border-grid bg-paper font-mono text-[11px] text-ink overflow-x-auto whitespace-pre-wrap break-words m-0">
+                              {codingAgentRun.final_test_output}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {Array.isArray(codingAgentRun.tool_audit_log) && codingAgentRun.tool_audit_log.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="font-mono text-[10px] font-bold uppercase text-muted">
+                          Tool Audit Log ({codingAgentRun.tool_audit_log.length})
+                        </div>
+                        <div className="border border-grid rounded-xs bg-paper divide-y divide-grid font-mono text-[10.5px] max-h-48 overflow-y-auto">
+                          {codingAgentRun.tool_audit_log.map((ev, idx) => (
+                            <div key={idx} className="px-2.5 py-1.5 flex items-center justify-between gap-2">
+                              <span className="text-ink truncate">
+                                <strong>{ev.tool}</strong>
+                                {Array.isArray(ev.files) && ev.files.length > 0 ? ` (${ev.files.join(", ")})` : ""}
+                                : {ev.result}
+                              </span>
+                              <span className="text-muted tabular-mono shrink-0">
+                                {ev.timestamp ? formatClockTime(ev.timestamp) : ""}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </section>

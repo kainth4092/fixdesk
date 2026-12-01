@@ -110,7 +110,7 @@ export default function Strip({
         {summary}
       </div>
 
-      {(ticket.routed_agent || linkedCount > 0) && (
+      {(ticket.routed_agent || linkedCount > 0 || ticket.coding_agent_run?.pr_number || ticket.coding_agent_run?.budget_stopped) && (
         <div className="flex flex-wrap items-center gap-1.5 font-mono text-[9.5px] text-muted">
           {ticket.routed_agent && (
             <span className="px-1.5 py-0 rounded-xs border border-grid bg-paper text-ink truncate max-w-[140px]">
@@ -120,6 +120,16 @@ export default function Strip({
           {linkedCount > 0 && (
             <span className="px-1.5 py-0 rounded-xs border border-grid bg-sunken text-ink tabular-mono">
               {linkedCount} file{linkedCount === 1 ? "" : "s"}
+            </span>
+          )}
+          {ticket.coding_agent_run?.pr_number && (
+            <span className="px-1.5 py-0 rounded-xs border border-sage bg-sage-tint text-sage-ink font-bold tabular-mono">
+              PR #{ticket.coding_agent_run.pr_number}
+            </span>
+          )}
+          {ticket.coding_agent_run?.budget_stopped && (
+            <span className="px-1.5 py-0 rounded-xs border border-amber bg-amber-tint text-amber-ink font-bold">
+              BUDGET CAP
             </span>
           )}
         </div>

@@ -72,6 +72,7 @@ def ensure_support_channel_columns(force: bool = False) -> None:
             "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS linked_code JSONB DEFAULT '[]'::jsonb;",
             "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS attachments JSONB DEFAULT '[]'::jsonb;",
             "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS thread_followups JSONB DEFAULT '[]'::jsonb;",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS coding_agent_run JSONB DEFAULT '{}'::jsonb;",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_support_tickets_channel_ext_id ON support_tickets(channel, external_message_id) WHERE external_message_id IS NOT NULL;",
             "CREATE INDEX IF NOT EXISTS idx_support_tickets_channel_thread ON support_tickets(channel, thread_id) WHERE thread_id IS NOT NULL;",
             "CREATE INDEX IF NOT EXISTS idx_support_tickets_sender_rate ON support_tickets(channel, sender_id, created_at);",
@@ -218,6 +219,25 @@ def _format_post_triage_reply(ticket: Dict[str, Any]) -> str:
         )
 
     if status_val == "investigating":
+        coding_run = ticket.get("coding_agent_run") or {}
+        if isinstance(coding_run, str):
+            try:
+                coding_run = json.loads(coding_run)
+            except Exception:
+                coding_run = {}
+        pr_url = coding_run.get("pr_url")
+        if pr_url:
+            pr_status = coding_run.get("status", "pr_ready")
+            return (
+                f"Ticket #{ticket_id} created. Classification: {classification} ({confidence_pct}% confidence). "
+                f"Routed to: {routed_agent}. Relevant files: {files_str}. "
+                f"Coding Agent ({pr_status}): {pr_url} — waiting for human review."
+            )
+        if coding_run.get("budget_stopped") and coding_run.get("stop_reason"):
+            return (
+                f"Ticket #{ticket_id} created. Classification: {classification} ({confidence_pct}% confidence). "
+                f"Coding Agent paused: {coding_run.get('stop_reason')}"
+            )
         return (
             f"Ticket #{ticket_id} created. Classification: {classification} ({confidence_pct}% confidence). "
             f"Routed to: {routed_agent}. Relevant files: {files_str}. "
@@ -521,6 +541,25 @@ def ingest_channel_message(
         support_graph.invoke(initial_state, config=config)
 
         final_ticket = get_support_ticket(ticket_id)
+        # Auto-run Phase 3 Coding Agent ONLY outside offline unit tests and ONLY when target repo is an allowed repo
+        if (
+            final_ticket
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+            and not final_ticket.get("is_flagged")
+            and final_ticket.get("status") != "needs_triage"
+            and final_ticket.get("classification") in ("frontend_bug", "backend_bug", "api_issue")
+        ):
+            try:
+                from project_init.config import get_project_config
+                from backend.coding_agent import get_coding_agent_adapter
+
+                proj_cfg = get_project_config(final_ticket.get("target_project") or "fixdesk")
+                if proj_cfg.is_allowed_repo:
+                    get_coding_agent_adapter().run_ticket(final_ticket)
+                    final_ticket = get_support_ticket(ticket_id) or final_ticket
+            except Exception as exc:
+                logger.warning(f"Coding Agent auto-run skipped for {ticket_id}: {redact_secrets(str(exc))}")
+
         if final_ticket and notify_on_channel and is_external:
             status_msg = _format_post_triage_reply(final_ticket)
             _dispatch_channel_reply(final_ticket, status_msg, adapter=resolved_adapter)
@@ -586,7 +625,7 @@ def list_support_tickets() -> List[Dict[str, Any]]:
             SELECT id, client_name, client_email, sender_id, channel, target_project,
                    message, status, classification, confidence, classification_reason,
                    routed_agent, suspected_area, linked_code, attachments, thread_followups,
-                   approval_token, thread_id, thread_url, is_flagged, flag_reason,
+                   coding_agent_run, approval_token, thread_id, thread_url, is_flagged, flag_reason,
                    created_at, updated_at
             FROM support_tickets
             ORDER BY created_at DESC;
@@ -636,6 +675,36 @@ def get_support_ticket(ticket_id: str) -> Optional[Dict[str, Any]]:
     finally:
         if conn:
             conn.close()
+
+
+def trigger_coding_agent_for_ticket(
+    ticket_id: str,
+    allow_protected_paths: bool = False,
+    adapter_name: Optional[str] = None,
+    llm_runner: Any = None,
+    github_client: Any = None,
+) -> Dict[str, Any]:
+    """Run Phase 3 Coding Agent on an existing Support Desk ticket via human UI request."""
+    ticket = get_support_ticket(ticket_id)
+    if not ticket:
+        raise ValueError(f"Ticket '{ticket_id}' not found.")
+    if ticket.get("is_flagged"):
+        raise PermissionError("Flagged security tickets cannot run Coding Agent.")
+
+    from backend.coding_agent import get_coding_agent_adapter
+
+    adapter = get_coding_agent_adapter(adapter_name)
+    res = adapter.run_ticket(
+        ticket,
+        allow_protected_paths=allow_protected_paths,
+        llm_runner=llm_runner,
+        github_client=github_client,
+    ).to_dict()
+    refreshed = get_support_ticket(ticket_id) or ticket
+    return {
+        "coding_agent_run": res,
+        "ticket": refreshed,
+    }
 
 
 # =============================================================================

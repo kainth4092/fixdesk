@@ -290,3 +290,12 @@
   - [x] Stage 6, 7 & 9: Add thread follow-up grouping, plain-text file-path thread replies, Telegram token redaction, prompt-injection & channel-approval blocking tests
   - [x] Stage 8: Update Support Desk UI (`Strip.jsx`, `StripBoard.jsx`, `Stamp.jsx`, `ChannelStatus.jsx`, `TicketDetail.jsx`, `SupportDeskView.jsx`) and build frontend cleanly
   - [x] Stage 10 & 11: Add comprehensive offline pytest suite, update docs (`CHANNELS_SETUP.md`, `USAGE.md`, `ARCHITECTURE.md`, `EXPLAIN.md`, `INTERVIEW_QA.md`, `DEMO_SCRIPT.md`, `.env.example`, `BLOCKED.md`), verify locally and prepare EC2 redeploy steps
+
+- [x] **Stage 23: Phase 3 — Autonomous Coding Agent (`fix/*` Branch, Test-First, PR Only)**
+  - [x] Write `PHASE3_DESIGN.md` with LangGraph Mermaid diagram + checkpointer design, update `DECISIONS.md` and `TASKS.md`
+  - [x] Stage 1 & 2: Extend `projects.yaml` / `ProjectConfig` (`is_practice_repo`, `github_repo`, `test_commands`, `protected_paths`, change limits) and implement isolated temporary git worktree / clone lifecycle (`backend/coding_agent/workspace.py`)
+  - [x] Stage 3, 4 & 5: Implement allowlisted tools (`backend/coding_agent/tools.py`), path/symlink confinement, `.env`/workflow/lockfile/auth/destructive-migration protection, and file/line change limits (`policy.py`)
+  - [x] Stage 6, 7 & 8: Implement isolated test runner (`shell=False`, no `.env` secrets, test DB only, timeout), test-first reproduction -> fix -> pass flow, and `<= 2` retry cap with `"tests failing"` PR labeling
+  - [x] Stage 9, 10 & 11: Implement GitHub single-repo fine-grained `GITHUB_TOKEN` scope verification (`github_client.py`), untrusted input wrapping, dual secret redaction, daily budget cap gate (`budget.py`), and `CodingAgentAdapter` interface
+  - [x] Stage 12 & 13: Implement LangGraph Coding Agent (`graph.py`), `audit_log` tool call recording, FastAPI `/support/tickets/{id}/coding-agent`, Support Desk `TicketDetail.jsx` UI trace/diff/test/PR view + budget stop banner
+  - [x] Stage 14 & 15: Build comprehensive offline pytest suite (`tests/test_coding_agent.py`) with throwaway bug fixture repo + local PR recorder, verify frontend lint/build + Playwright, and update all docs (`USAGE.md`, `ARCHITECTURE.md`, `EXPLAIN.md`, `INTERVIEW_QA.md`, `DEMO_SCRIPT.md`, `.env.example`, `BLOCKED.md`)

@@ -21,9 +21,21 @@ class ProjectConfig:
     local_path: str
     default_branch: str = "main"
     cloud_index_allowed: bool = False
+    is_practice_repo: bool = False
+    allowed_repo: bool = False
+    github_repo: str = ""
+    test_commands: List[str] = field(default_factory=lambda: ["pytest -q"])
+    protected_paths: List[str] = field(default_factory=list)
+    max_files_changed: int = 4
+    max_lines_changed: int = 120
     include: List[str] = field(default_factory=list)
     exclude: List[str] = field(default_factory=list)
     channels: Dict[str, List[str]] = field(default_factory=dict)
+
+    @property
+    def is_allowed_repo(self) -> bool:
+        """True when this repository is explicitly enabled for the Coding Agent."""
+        return bool(self.allowed_repo or self.is_practice_repo)
 
     @property
     def root_path(self) -> Path:
@@ -76,12 +88,27 @@ def load_projects_config(config_path: Optional[str] = None) -> List[ProjectConfi
                 elif ch_targets is not None and str(ch_targets).strip():
                     channels_map[key] = [str(ch_targets).strip()]
 
+        raw_tests = entry.get("test_commands")
+        if isinstance(raw_tests, list) and raw_tests:
+            test_cmds = [str(c).strip() for c in raw_tests if str(c).strip()]
+        else:
+            test_cmds = ["pytest -q"]
+
+        is_allowed_flag = bool(entry.get("allowed_repo", entry.get("is_practice_repo", False)))
+
         configs.append(
             ProjectConfig(
                 name=name,
                 local_path=resolved,
                 default_branch=str(entry.get("default_branch", "main")).strip() or "main",
                 cloud_index_allowed=bool(entry.get("cloud_index_allowed", False)),
+                is_practice_repo=is_allowed_flag,
+                allowed_repo=is_allowed_flag,
+                github_repo=str(entry.get("github_repo", "")).strip(),
+                test_commands=test_cmds,
+                protected_paths=[str(g).strip() for g in (entry.get("protected_paths") or []) if str(g).strip()],
+                max_files_changed=max(1, int(entry.get("max_files_changed", 4) or 4)),
+                max_lines_changed=max(10, int(entry.get("max_lines_changed", 120) or 120)),
                 include=[str(g) for g in (entry.get("include") or [])],
                 exclude=[str(g) for g in (entry.get("exclude") or [])],
                 channels=channels_map,

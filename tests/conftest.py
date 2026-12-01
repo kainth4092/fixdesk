@@ -34,6 +34,12 @@ os.environ["READONLY_DATABASE_URL"] = TEST_READONLY_URL
 if os.environ.get("RUN_LIVE_GEMINI_TESTS", "").strip() != "1":
     os.environ["GOOGLE_API_KEY"] = ""
 
+# Prevent automated pytest runs from calling live GitHub APIs unless explicitly requested
+if os.environ.get("RUN_LIVE_GITHUB_TESTS", "").strip() != "1":
+    os.environ["GITHUB_TOKEN"] = ""
+    os.environ["GITHUB_PRACTICE_REPO"] = ""
+    os.environ["GITHUB_ALLOWED_REPO"] = ""
+
 # Prevent automated pytest runs from calling live GCP / BigQuery / Vertex AI unless explicitly requested
 if os.environ.get("RUN_LIVE_GCP_TESTS", "").strip() != "1":
     os.environ["STORAGE_BACKEND"] = "local"

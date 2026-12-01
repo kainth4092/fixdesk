@@ -87,3 +87,35 @@ Every external channel enforces four gates in `backend/support/service.py` and `
 
 ### 24. How are follow-up developer replies handled in Telegram/Email/Slack without duplicate tickets?
 Each inbound payload generates both a unique `external_message_id` (used for strict idempotent deduplication via a unique `(channel, external_message_id)` index) and a stable `thread_id` (Slack `channel:thread_ts`, Email `In-Reply-To`/`References` root, or Telegram `chat_id:topic_id` / `reply_to_message_id`, including replies to the bot's own reply IDs stored in `channel_metadata`). Clean follow-up messages append to `thread_followups` and log `THREAD_FOLLOWUP` in `audit_log` under the existing ticket.
+
+---
+
+### 25. What happens if the Coding Agent writes a wrong or broken fix?
+First, edits only touch an ephemeral `fix/<ticket-id>-<slug>` git worktree — `main` and the operator's working directory stay untouched. Second, `run_tests` catches failures immediately, feeds the redacted test output back to `edit` for at most `2` retries, and if tests still fail after `2` retries, refuses to mark the PR ready — opening a draft PR explicitly labeled **`tests failing`** so a human sees exact failure logs instead of a silent regression.
+
+### 26. Why does the Coding Agent use git worktrees/temp clones instead of editing the checked-out repository directly?
+A shared checkout can contain uncommitted developer work or leave partial edits behind if a crash occurs. `create_isolated_workspace()` verifies `git status --porcelain` is clean, checks out a dedicated `fix/*` branch inside an OS temp folder via `git worktree add`, deletes the temp directory in a `finally` block, and refuses all writes on `main`.
+
+### 27. Why disallow a free bash terminal and restrict the Coding Agent to allowlisted tools?
+Free bash access turns any prompt injection inside a ticket, issue comment, or repository file into arbitrary command execution (`cat .env`, `curl`, `rm`). FixDesk provides only path-confined file tools, `shell=False` test commands whitelisted in `projects.yaml`, and scoped `git_*`/`create_pr` wrappers.
+
+### 28. How do you verify a Coding Agent fix actually fixes the reported bug instead of deleting tests?
+The LangGraph workflow inserts a **`TestFirst`** node before **`Edit`**: it first finds or adds a failing reproduction test and confirms `baseline_test_passed=False`. Only after observing the baseline failure does it edit the implementation and verify `final_test_passed=True`, reporting both outputs side-by-side in the PR body and UI.
+
+### 29. How do protected files and change-size caps limit blast radius?
+`backend/coding_agent/policy.py` blocks reads on `.env*`/keys and blocks writes on `.env*`, CI workflows (`.github/workflows/**`, `.gitlab-ci.yml`), dependency lockfiles (`package-lock.json`, `poetry.lock`), auth/security files, destructive SQL migrations (`DROP`/`TRUNCATE`), and custom `protected_paths`, while `enforce_change_limits()` stops PRs exceeding `max_files_changed` (`4`) or `max_lines_changed` (`120`) as `needs_human`.
+
+### 30. How do you ensure `run_tests` cannot exfiltrate `.env` secrets or mutate production databases?
+`AllowlistedCodingTools.run_tests()` invokes only `projects.yaml` `test_commands` via `shlex.split` + `subprocess.run(..., shell=False)` with a freshly constructed environment containing only minimal OS variables (`PATH`, `HOME`, `TMPDIR`, `LANG`, `PYTHONDONTWRITEBYTECODE=1`) and optional `fixdesk_test` DB URL — stripping `GOOGLE_API_KEY`, `GITHUB_TOKEN`, `TELEGRAM_BOT_TOKEN`, and production `DATABASE_URL`.
+
+### 31. How do you verify `GITHUB_TOKEN` has least-privilege scope before running?
+`verify_github_token_scope()` queries `GET /repos/{owner}/{repo}` and `GET /user/repos` at preflight: it refuses any token with `permissions.admin=True` / `maintain=True`, refuses missing `push` rights, and refuses tokens accessible across multiple repositories — requiring a fine-grained PAT scoped exclusively to this single allowed repo (`kainth4092/fixdesk`).
+
+### 32. Why can the Coding Agent never merge its own Pull Request?
+FixDesk intentionally omits any merge tool or endpoint from `AllowlistedCodingTools` and `GitHubPrClient`, blocks `main` pushes in both `git_commit` and `git_push`, and requires fine-grained PAT scope limited to `Contents: Read/Write` + `Pull requests: Read/Write` on the single allowed repo so human review is mandatory.
+
+### 33. How does Phase 3 prevent unexpected LLM quota exhaustion during retry loops?
+Every `plan`, `test_first`, and `edit` step calls `check_budget_available()` before invoking the model and `record_ai_usage()` afterward via `backend/cloud/budget.py`. Once `AI_DAILY_REQUEST_LIMIT` or `AI_DAILY_TOKEN_LIMIT` is hit, execution halts immediately with `status="budget_exceeded"` and displays the exact stop reason in the ticket UI.
+
+### 34. How could you swap in an external CLI coding agent later without rewriting Support Desk?
+`backend/coding_agent/adapter.py` defines the narrow `CodingAgentAdapter` interface (`run_ticket(...) -> CodingAgentResult`). Support Desk calls `get_coding_agent_adapter()`, defaulting to `LangGraphCodingAgent`, so any future headless CLI adapter can plug in cleanly while preserving identical audit logging and UI rendering.

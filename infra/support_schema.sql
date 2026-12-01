@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS support_tickets (
     linked_code JSONB DEFAULT '[]'::jsonb,
     attachments JSONB DEFAULT '[]'::jsonb,
     thread_followups JSONB DEFAULT '[]'::jsonb,
+    coding_agent_run JSONB DEFAULT '{}'::jsonb,
     investigation JSONB DEFAULT '{}'::jsonb,
     proposed_fix JSONB DEFAULT '{}'::jsonb,
     sandbox_diff JSONB DEFAULT '{}'::jsonb,
