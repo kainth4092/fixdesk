@@ -48,16 +48,21 @@ def _sanitized_server_env(workspace_root: Path, port: int, extra_env: Optional[D
     """Build a restricted child environment with ZERO secrets and test-only DB isolation."""
     venv_bin = str(Path(sys.executable).parent)
     base_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    tmp_home = str(Path(tempfile.gettempdir()) / "fixdesk_verify_home")
+    Path(tmp_home).mkdir(parents=True, exist_ok=True)
     env: Dict[str, str] = {
         "PATH": f"{venv_bin}{os.pathsep}{base_path}" if venv_bin not in base_path else base_path,
-        "HOME": str(workspace_root),
+        "HOME": tmp_home,
+        "XDG_CACHE_HOME": str(Path(tmp_home) / ".cache"),
+        "XDG_CONFIG_HOME": str(Path(tmp_home) / ".config"),
+        "XDG_DATA_HOME": str(Path(tmp_home) / ".local"),
         "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         "PORT": str(port),
         "TESTING": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUNBUFFERED": "1",
-        "AI_BUDGET_STATE_PATH": str(workspace_root / ".tmp_budget_verify.json"),
+        "AI_BUDGET_STATE_PATH": str(Path(tmp_home) / "budget_verify.json"),
     }
     test_db_url = os.environ.get("CODING_AGENT_TEST_DATABASE_URL", "").strip()
     if test_db_url and "fixdesk_test" in test_db_url:
