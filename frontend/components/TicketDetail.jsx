@@ -118,6 +118,14 @@ export default function TicketDetail({
   const isApplied = ticket?.status === "done";
   const isRejected = ticket?.status === "rejected";
 
+  const authRole = String(authState?.role || "").toLowerCase();
+  const canReview = !authState?.authenticated || authRole === "reviewer" || authRole === "admin";
+  const isViewerOnly = Boolean(authState?.authenticated && authRole === "viewer");
+  const deployStatus = ticket?.deploy_status || {};
+  const isStagingProposal =
+    ticket?.classification === "deploy_request" ||
+    ticket?.proposed_fix?.fix_type === "staging_deploy";
+
   const clientName =
     ticket?.client_name || ticket?.sender_name || ticket?.sender || "Client";
   const clientEmail =
@@ -428,7 +436,7 @@ export default function TicketDetail({
                         {String(codingAgentRun.status).replace(/_/g, " ")}
                       </span>
                     )}
-                    {canRunCodingAgent && onRunCodingAgent && (
+                    {canRunCodingAgent && onRunCodingAgent && !isViewerOnly && (
                       <button
                         type="button"
                         disabled={isRunningCodingAgent}
@@ -615,7 +623,7 @@ export default function TicketDetail({
                         <span>{verificationReport.passed ? "VERIFIED PASS" : "VERIFICATION FAILED"}</span>
                       </span>
                     )}
-                    {canRunCodingAgent && onVerifyTicket && (
+                    {canRunCodingAgent && onVerifyTicket && !isViewerOnly && (
                       <button
                         type="button"
                         disabled={isVerifying}
@@ -962,6 +970,39 @@ export default function TicketDetail({
               </section>
             )}
 
+            {/* Staging Deploy Proposal & Dispatch Status (Zero Production Path) */}
+            {(isStagingProposal || Boolean(deployStatus?.status)) && (
+              <section className="p-3.5 rounded-xs border border-grid bg-raised space-y-2" data-testid="staging-deploy-section">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-grid">
+                  <span className="font-mono text-[10.5px] font-bold uppercase tracking-wider text-muted">
+                    Staging CI Workflow (No Production Path)
+                  </span>
+                  <span className="px-2 py-0.5 rounded-xs border border-amber bg-amber-tint font-mono text-[10px] font-bold uppercase text-amber-ink">
+                    {deployStatus?.status
+                      ? String(deployStatus.status).replace(/_/g, " ")
+                      : proposedFix?.dry_run === false
+                      ? "STAGING LIVE"
+                      : "STAGING DRY-RUN"}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] text-ink space-y-1">
+                  <div>
+                    <strong>Environment:</strong> {deployStatus?.environment || proposedFix?.environment || "staging"} (strictly enforced)
+                  </div>
+                  {(deployStatus?.workflow || proposedFix?.workflow) && (
+                    <div>
+                      <strong>Workflow:</strong> {deployStatus?.workflow || proposedFix?.workflow} @ {deployStatus?.ref || proposedFix?.ref || "main"}
+                    </div>
+                  )}
+                  {(deployStatus?.rollback_instructions || proposedFix?.rollback_instructions) && (
+                    <div className="p-2 rounded-xs border border-grid bg-paper text-[10.5px] text-muted leading-snug">
+                      {deployStatus?.rollback_instructions || proposedFix?.rollback_instructions}
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
             {/* 6. Deliberate Human-in-the-Loop Approval Gate */}
             {isPendingApproval && (
               <section className="p-4 rounded-xs border-[1.5px] border-seal bg-raised paper-stack space-y-3" data-testid="hitl-approval-gate">
@@ -975,7 +1016,9 @@ export default function TicketDetail({
                 </div>
 
                 <p className="text-xs text-muted leading-relaxed">
-                  {codingAgentRun?.pr_number
+                  {isStagingProposal
+                    ? "Staging-only CI workflow plan ready. Approving dispatches workflow_dispatch strictly to 'staging' (zero production path exists) and notifies the channel with manual rollback steps."
+                    : codingAgentRun?.pr_number
                     ? "Verified PR ready. Review the diff, tests, and verification evidence above. Approving marks the PR ready for human merge on GitHub and notifies the channel."
                     : "Verified on an isolated sandbox without modifying production tables. Review the diff and before/after table above before approving."}
                 </p>
@@ -983,7 +1026,7 @@ export default function TicketDetail({
                 {!authState?.authenticated ? (
                   <div className="p-3 rounded-xs border border-amber bg-amber-tint flex flex-wrap items-center justify-between gap-2">
                     <span className="font-mono text-xs text-amber-ink font-semibold">
-                      Sign in as operator to approve or reject this ticket. Channels and agents cannot approve.
+                      Sign in as reviewer or admin to approve or reject this ticket. Channels and agents cannot approve.
                     </span>
                     <button
                       type="button"
@@ -995,6 +1038,14 @@ export default function TicketDetail({
                       <span>Sign In to Review</span>
                     </button>
                   </div>
+                ) : !canReview ? (
+                  <div
+                    role="status"
+                    data-testid="viewer-readonly-notice"
+                    className="p-3 rounded-xs border border-amber bg-amber-tint font-mono text-xs text-amber-ink font-semibold"
+                  >
+                    Signed in as &apos;{authState.username}&apos; ({authRole}). Read-only viewer role cannot approve, reject, or dispatch staging deploys (requires reviewer or admin).
+                  </div>
                 ) : !confirmingApprove ? (
                   <div className="flex flex-wrap items-center gap-2.5">
                     <button
@@ -1003,7 +1054,11 @@ export default function TicketDetail({
                       disabled={isApproving}
                       className="px-4 py-2 rounded-xs border border-seal bg-seal text-seal-on font-mono text-xs font-bold uppercase tracking-wider hover:opacity-90 cursor-pointer disabled:opacity-50"
                     >
-                      {codingAgentRun?.pr_number ? "Approve PR for Merge" : "Approve & Apply Fix"}
+                      {isStagingProposal
+                        ? "Approve Staging Deploy"
+                        : codingAgentRun?.pr_number
+                        ? "Approve PR for Merge"
+                        : "Approve & Apply Fix"}
                     </button>
                     <button
                       type="button"
@@ -1016,7 +1071,9 @@ export default function TicketDetail({
                 ) : (
                   <div className="p-3 rounded-xs border border-seal bg-seal-tint space-y-2.5">
                     <div className="font-mono text-xs font-bold text-seal-ink">
-                      {codingAgentRun?.pr_number
+                      {isStagingProposal
+                        ? `Confirm STAGING deploy dispatch as ${authState.username || "reviewer"} (${authRole || "reviewer"})? Targets strictly 'staging' only.`
+                        : codingAgentRun?.pr_number
                         ? `Confirm approval as ${authState.username || "operator"}? Marks PR #${codingAgentRun.pr_number} accepted for human merge and replies on the channel thread.`
                         : "Confirm production commit? This applies the verified remediation and notifies the sender."}
                     </div>
@@ -1027,7 +1084,13 @@ export default function TicketDetail({
                         disabled={isApproving}
                         className="px-3.5 py-1.5 rounded-xs border border-seal bg-seal text-seal-on font-mono text-xs font-bold uppercase tracking-wider cursor-pointer disabled:opacity-50"
                       >
-                        {isApproving ? "Approving..." : codingAgentRun?.pr_number ? "Confirm Approve" : "Confirm Apply"}
+                        {isApproving
+                          ? "Approving..."
+                          : isStagingProposal
+                          ? "Confirm Staging Dispatch"
+                          : codingAgentRun?.pr_number
+                          ? "Confirm Approve"
+                          : "Confirm Apply"}
                       </button>
                       <button
                         type="button"

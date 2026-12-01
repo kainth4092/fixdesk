@@ -333,3 +333,21 @@ flowchart TD
 
 - **Auth & CSRF (`backend/auth.py`)**: Single-user login uses `hashlib.scrypt` (`ADMIN_PASSWORD_HASH`), `HMAC-SHA256` signed `httpOnly` cookie (`SESSION_SECRET`), sliding-window login rate limiter, and mandatory `X-CSRF-Token` verification on all mutating endpoints.
 - **Local Evidence Storage (`backend/verification/storage.py`)**: Screenshots and `report.json` live under git-ignored `./data/verifications/<ticket_id>/` on local disk (excluded from git and PostgreSQL/RDS) and load safely via `GET /support/tickets/{id}/evidence/{file}` (and Next.js `/api/evidence/...` proxy).
+
+---
+
+## 11. Phase 5 Productionization Architecture (Teams, Staging CI, Multi-Repo, RBAC & Hardening)
+
+```mermaid
+flowchart LR
+    Teams["Teams Webhook (/api/teams/messages)"] -->|"M365 Agents RS256 JWT / HMAC + Replay Guard"| Router["Multi-Repo Router (Channel -> Keyword -> Ambiguity Check)"]
+    Channels["Telegram / Slack / Email / UI Simulator"] --> Router
+    Router -->|"Unexpected Error"| DLQ["PostgreSQL dead_letter_queue (Admin Retry / Dismiss)"]
+    Router -->|"Permission & Repo Isolation"| Gate["RBAC + Kill Switch + Daily USD/Token Budget"]
+    Gate -->|"deploy_request (staging only)"| StagingPlan["fix_ready Staging Proposal (No Prod Path)"]
+    StagingPlan -->|"UI Reviewer/Admin + CSRF"| StagingCI["workflow_dispatch -> staging (DRY-RUN Default) + Rollback Reply"]
+```
+
+- **Teams (`backend/support/channels/teams.py`)**: Follows the **Microsoft 365 Agents SDK** security model (`microsoft-agents-hosting-core`, `microsoft-agents-activity`, `microsoft-agents-authentication-msal`), validating RS256 JWKS Bearer JWTs or HMAC Outgoing Webhooks cleanly while remaining disabled (`503`) unless env vars exist.
+- **RBAC (`backend/auth.py`)**: Enforces `viewer` (read-only), `reviewer` (approve/reject/verify/coding-agent/staging-deploy), and `admin` (reviewer + settings/kill-switch/channels/repo-config/DLQ/uploads) via `require_role`, `X-CSRF-Token`, and sliding-window API rate limits.
+- **Hardening (`backend/hardening.py`, `backend/cloud/budget.py`)**: Emits redacted JSON logs (`JsonRedactingFormatter`), serves `/healthz` + `/readyz`, retries Gemini/GitHub calls with exponential backoff (`retry_with_backoff`) & graceful Gemini 429 handling, enforces `webhook_deliveries` replay protection, persists the UI Kill Switch in `system_settings`, and enforces daily token + USD cost caps. See [`SECURITY.md`](SECURITY.md).

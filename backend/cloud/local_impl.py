@@ -21,6 +21,7 @@ from psycopg2.extras import RealDictCursor, execute_batch
 
 from backend.cloud.budget import BudgetExceededError, check_budget_available, record_ai_usage
 from backend.cloud.config import is_valid_gemini_api_key
+from backend.hardening import GeminiRateLimitError, is_rate_limit_error, retry_with_backoff
 from backend.cloud.interfaces import (
     EmbeddingClient,
     FileStore,
@@ -974,23 +975,22 @@ class GeminiApiLlmClient(LlmClient):
             return None
         check_budget_available()
         runnable = model.bind_tools(tools) if tools else model
-        last_exc: Optional[Exception] = None
-        for attempt in range(3):
-            try:
-                resp = runnable.invoke(messages)
-                in_chars = sum(len(str(m)) for m in messages) if isinstance(messages, list) else len(str(messages))
-                out_chars = len(str(getattr(resp, "content", resp)))
-                record_ai_usage(requests=1, input_chars=in_chars, output_chars=out_chars)
-                return resp
-            except BudgetExceededError:
-                raise
-            except Exception as exc:
-                last_exc = exc
-                if attempt < 2:
-                    time.sleep(0.5 * (2 ** attempt))
-        if last_exc:
-            raise last_exc
-        return None
+        try:
+            resp = retry_with_backoff(
+                lambda: runnable.invoke(messages),
+                max_attempts=3,
+                base_delay=0.5,
+            )
+        except Exception as exc:
+            if is_rate_limit_error(exc):
+                raise GeminiRateLimitError(
+                    "Gemini rate limit exceeded after retries; falling back gracefully."
+                ) from exc
+            raise
+        in_chars = sum(len(str(m)) for m in messages) if isinstance(messages, list) else len(str(messages))
+        out_chars = len(str(getattr(resp, "content", resp)))
+        record_ai_usage(requests=1, input_chars=in_chars, output_chars=out_chars)
+        return resp
 
     def status_summary(self) -> Dict[str, Any]:
         return {

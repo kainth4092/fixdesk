@@ -35,7 +35,7 @@ Real channel listeners are implemented and ready to start automatically with the
 | **Telegram (Primary Live)** | `Not configured` | Set `TELEGRAM_BOT_TOKEN` (from `@BotFather`) and `TELEGRAM_ALLOWED_USERS` (numeric user ID or `@username`) in `.env` | [docs/CHANNELS_SETUP.md](docs/CHANNELS_SETUP.md#telegram) |
 | **Email (IMAP/SMTP)** | `Not configured` | Set `IMAP_HOST`, `IMAP_USER`, `IMAP_APP_PASSWORD` (Gmail App Password), `SMTP_HOST`, `SMTP_PORT`, and `EMAIL_ALLOWED_SENDERS` in `.env` | [docs/CHANNELS_SETUP.md](docs/CHANNELS_SETUP.md) |
 | **Slack (Socket Mode)** | `Not configured` | Set `SLACK_BOT_TOKEN` (`xoxb-...`), `SLACK_APP_TOKEN` (`xapp-...`), and `SLACK_ALLOWED_CHANNELS` in `.env` | [docs/CHANNELS_SETUP.md](docs/CHANNELS_SETUP.md) |
-| **Microsoft Teams** | `Not configured` (Stub) | Requires Microsoft 365 / Azure tenant admin to register an Azure Bot, approve Entra ID permissions, and provide a public HTTPS messaging endpoint | [docs/TEAMS_SETUP.md](docs/TEAMS_SETUP.md) |
+| **Microsoft Teams** | `Not configured` (Disabled by default) | Microsoft 365 Agents SDK adapter implemented (`backend/support/channels/teams.py`); disabled (`503`) until IT/M365 admin provisions Entra App + Azure Bot (`TEAMS_APP_ID`, `TEAMS_APP_SECRET`, `TEAMS_TENANT_ID`, `TEAMS_ALLOWED_*`) and public HTTPS endpoint (`/api/teams/messages`) | [docs/TEAMS_SETUP.md](docs/TEAMS_SETUP.md) |
 
 ---
 
@@ -84,3 +84,15 @@ Real channel listeners are implemented and ready to start automatically with the
   .venv/bin/python3 -m backend.auth --set-password --username admin
   ```
 - **Optional Inbound GitHub Webhook (`GITHUB_WEBHOOK_SECRET`)**: Your laptop has no public inbound URL, so PR merge/close detection runs cleanly via 60s outbound GitHub API polling (`PR_POLL_INTERVAL_SECONDS=60`). `/webhooks/github` remains intentionally disabled (`503`) unless you configure `GITHUB_WEBHOOK_SECRET` in an environment with a public HTTPS URL (such as EC2 behind TLS).
+
+---
+
+### 6. Phase 5 Items Blocked / Gated by External Admin Access or Cloud-Free Policy
+1. **Live Microsoft Teams End-to-End Tenant Delivery (`TEAMS_APP_ID`, `TEAMS_APP_SECRET`, Public HTTPS Endpoint)**:
+   - **What cannot be tested live**: Real Microsoft Teams chat -> Azure Bot Connector -> Entra ID JWKS fetch -> `/api/teams/messages` delivery and live Microsoft Entra OAuth2 reply calls require a company Microsoft 365 / Azure tenant administrator to approve the Azure Bot app registration, upload the custom Teams manifest, and configure a public HTTPS URL.
+   - **What is built & verified offline**: Full `TeamsAdapter` (`JWT` RS256 verification + `tid`/`aud`/`iss` checks, Outgoing Webhook `HMAC` verification, `<at>` mention stripping, fail-closed allowlists, replay protection, outbound reply payload, disabled `503` default) verified in `tests/test_phase5_prod.py` using ephemeral RSA keys and `httpx.MockTransport`. See [docs/TEAMS_SETUP.md](docs/TEAMS_SETUP.md).
+2. **Live GitHub Actions Staging Workflow Dispatch (`STAGING_DEPLOY_DRY_RUN=true`)**:
+   - **What is dry-run by default**: FixDesk defaults `STAGING_DEPLOY_DRY_RUN=true` so staging deploy approvals print and log the exact `workflow_dispatch` payload (`environment: "staging"`) without mutating GitHub Actions runs on your personal repo. Sample CI workflow lives solely in [docs/examples/github-actions-staging.yml](docs/examples/github-actions-staging.yml).
+   - **Live test note**: Non-dry-run `workflow_dispatch` HTTP call structure is verified offline via `httpx.MockTransport` in `tests/test_phase5_prod.py`.
+3. **Cloud Deployments & Extra Repos (`docs/DEPLOY_GCP.md`, `docs/DEPLOY_AWS.md`)**:
+   - Built & verified strictly on the laptop (`fixdesk_test` DB + isolated fixture git repos in `tmp_path`); no cloud deployments or paid API calls were executed.

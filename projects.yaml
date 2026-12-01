@@ -10,6 +10,15 @@ projects:
     is_practice_repo: true
     allowed_repo: true
     github_repo: "kainth4092/fixdesk"
+    github_token_env: "GITHUB_TOKEN"
+    allowed_deploy_env: "staging"
+    deploy_workflow: "deploy-staging.yml"
+    allowed_channels:
+      - "*"
+    allowed_senders:
+      - "*"
+    keywords:
+      - "fixdesk"
     test_commands:
       - "python -m pytest -q --ignore=tests/test_zero_mock_guardrails.py --ignore=tests/test_coding_agent.py --ignore=tests/test_phase4_hitl.py"
     protected_paths:

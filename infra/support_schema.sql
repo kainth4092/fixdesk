@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS support_tickets (
     channel_metadata JSONB DEFAULT '{}'::jsonb,
     is_flagged BOOLEAN NOT NULL DEFAULT FALSE,
     flag_reason TEXT,
+    deploy_status JSONB DEFAULT '{}'::jsonb,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
@@ -65,3 +66,32 @@ CREATE TABLE IF NOT EXISTS sales_sandbox (LIKE sales INCLUDING ALL);
 GRANT SELECT ON support_tickets TO sales_readonly;
 GRANT SELECT ON audit_log TO sales_readonly;
 GRANT SELECT ON sales_sandbox TO sales_readonly;
+
+-- 4. Operational Hardening Tables (Kill Switch, Dead-Letter Queue, Replay Protection)
+CREATE TABLE IF NOT EXISTS system_settings (
+    setting_key VARCHAR(64) PRIMARY KEY,
+    setting_value JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_by VARCHAR(128),
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS dead_letter_queue (
+    id VARCHAR(64) PRIMARY KEY,
+    channel VARCHAR(64) NOT NULL,
+    sender_id VARCHAR(128),
+    target_project VARCHAR(128) NOT NULL DEFAULT 'fixdesk',
+    external_message_id VARCHAR(255),
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    error_message TEXT NOT NULL,
+    attempts INT NOT NULL DEFAULT 1,
+    status VARCHAR(32) NOT NULL DEFAULT 'pending',
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    source VARCHAR(32) NOT NULL,
+    delivery_id VARCHAR(255) NOT NULL,
+    received_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (source, delivery_id)
+);

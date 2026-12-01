@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 from backend.cloud.auth import GcpAuthError, check_adc_status, load_adc_credentials
 from backend.cloud.budget import BudgetExceededError, check_budget_available, record_ai_usage
 from backend.cloud.config import get_gcp_project_id, get_gcp_region
+from backend.hardening import GeminiRateLimitError, is_rate_limit_error, retry_with_backoff
 from backend.cloud.interfaces import EmbeddingClient, LlmClient
 from backend.cloud.local_impl import (
     DEFAULT_EMBEDDING_MODEL,
@@ -109,33 +110,32 @@ class VertexLlmClient(LlmClient):
             return None
         check_budget_available()
         runnable = model.bind_tools(tools) if tools else model
-        last_exc: Optional[Exception] = None
-        for attempt in range(3):
-            try:
-                resp = runnable.invoke(messages)
-                in_chars = (
-                    sum(len(str(m)) for m in messages)
-                    if isinstance(messages, list)
-                    else len(str(messages))
-                )
-                out_chars = len(str(getattr(resp, "content", resp)))
-                tok = _extract_usage_tokens(resp)
-                record_ai_usage(
-                    requests=1,
-                    input_chars=in_chars,
-                    output_chars=out_chars,
-                    tokens=tok,
-                )
-                return resp
-            except BudgetExceededError:
-                raise
-            except Exception as exc:
-                last_exc = exc
-                if attempt < 2:
-                    time.sleep(0.5 * (2 ** attempt))
-        if last_exc:
-            raise last_exc
-        return None
+        try:
+            resp = retry_with_backoff(
+                lambda: runnable.invoke(messages),
+                max_attempts=3,
+                base_delay=0.5,
+            )
+        except Exception as exc:
+            if is_rate_limit_error(exc):
+                raise GeminiRateLimitError(
+                    "Vertex Gemini rate limit exceeded after retries; falling back gracefully."
+                ) from exc
+            raise
+        in_chars = (
+            sum(len(str(m)) for m in messages)
+            if isinstance(messages, list)
+            else len(str(messages))
+        )
+        out_chars = len(str(getattr(resp, "content", resp)))
+        tok = _extract_usage_tokens(resp)
+        record_ai_usage(
+            requests=1,
+            input_chars=in_chars,
+            output_chars=out_chars,
+            tokens=tok,
+        )
+        return resp
 
     def status_summary(self) -> Dict[str, Any]:
         adc = check_adc_status()

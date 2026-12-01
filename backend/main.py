@@ -35,19 +35,34 @@ from backend.auth import (
     get_auth_config,
     get_optional_operator,
     require_operator_csrf,
+    require_role,
 )
 from backend.coding_agent.pr_poller import (
     handle_github_webhook_payload,
     poll_open_prs_once,
     pr_poller_worker,
 )
+from backend.hardening import (
+    KillSwitchActiveError,
+    StaleWebhookError,
+    WebhookReplayError,
+    assert_agents_not_paused,
+    check_and_record_webhook_delivery,
+    configure_structured_logging,
+    enqueue_dead_letter,
+    get_kill_switch_state,
+    list_dead_letters,
+    set_kill_switch_state,
+    update_dead_letter,
+)
 from backend.rag.retrieval import list_indexed_sources, get_db_connection
 from backend.support.channel_manager import channel_manager
+from backend.support.security import redact_secrets
 from mcp_server.tools import get_data_quality_report
 
 load_dotenv()
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+configure_structured_logging()
 logger = logging.getLogger("FastAPIServer")
 
 
@@ -160,6 +175,7 @@ def get_system_status():
 
     adc_status = check_adc_status()
     budget_status = get_budget_status()
+    kill_switch_state = get_kill_switch_state()
 
     available_tools = [
         {"name": "query_sales", "description": "Read-only SQL query against structured sales data", "type": "sql"},
@@ -191,7 +207,38 @@ def get_system_status():
         "document_rag_backend": get_document_rag_backend(),
         "adc_status": adc_status,
         "ai_budget": budget_status,
+        "kill_switch": kill_switch_state,
     }
+
+
+@app.get("/healthz", status_code=status.HTTP_200_OK)
+def liveness_endpoint():
+    """Lightweight liveness probe for container orchestrators."""
+    return {"status": "alive"}
+
+
+@app.get("/readyz", status_code=status.HTTP_200_OK)
+def readiness_endpoint(response: Response):
+    """Readiness probe verifying PostgreSQL connectivity, Kill Switch state, and budget health."""
+    from backend.cloud.budget import get_budget_status
+    from backend.cloud.factories import get_sales_store, get_vector_store
+
+    sales_health = get_sales_store().health_check()
+    vec_health = get_vector_store().health_check()
+    db_ok = sales_health.get("database") == "connected"
+    ks = get_kill_switch_state()
+    budget = get_budget_status()
+    ready = bool(db_ok and not ks.get("enabled"))
+    if not db_ok:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    return {
+        "status": "ready" if ready else ("paused" if ks.get("enabled") and db_ok else "not_ready"),
+        "database": sales_health.get("database", "disconnected"),
+        "pgvector_ready": bool(vec_health.get("pgvector_ready", False)),
+        "kill_switch": ks,
+        "ai_budget": budget,
+    }
+
 
 @app.post("/chat", response_model=ChatResponse, status_code=status.HTTP_200_OK)
 def chat_endpoint(payload: ChatRequest):
@@ -203,6 +250,10 @@ def chat_endpoint(payload: ChatRequest):
     4. Check: verifies factual groundedness with a max 2 retry cap
     5. Persistence: records chat exchange into PostgreSQL conversations and messages tables.
     """
+    try:
+        assert_agents_not_paused()
+    except KillSwitchActiveError as kse:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(kse))
     thread_id = payload.thread_id or str(uuid.uuid4())
     config = {"configurable": {"thread_id": thread_id}}
     
@@ -506,20 +557,22 @@ class LoginRequest(BaseModel):
 
 @app.get("/auth/me", status_code=status.HTTP_200_OK)
 def get_auth_me_endpoint(request: Request):
-    """Return current session authentication state & CSRF token (read-only)."""
+    """Return current session authentication state, role & CSRF token (read-only)."""
     cfg = get_auth_config()
     session = get_optional_operator(request)
     return {
         "authenticated": session is not None,
         "username": session.username if session else None,
+        "role": session.role if session else None,
         "csrf_token": session.csrf_token if session else None,
         "configured": cfg["configured"],
+        "roles_configured": cfg.get("roles_configured", []),
     }
 
 
 @app.post("/auth/login", status_code=status.HTTP_200_OK)
 def login_endpoint(payload: LoginRequest, request: Request, response: Response):
-    """Authenticate single operator against .env password hash with rate limiting & httpOnly cookie."""
+    """Authenticate operator (`viewer`, `reviewer`, `admin`) with rate limiting & httpOnly cookie."""
     try:
         session = authenticate_and_issue_cookie(
             request,
@@ -531,6 +584,7 @@ def login_endpoint(payload: LoginRequest, request: Request, response: Response):
             "status": "SUCCESS",
             "authenticated": True,
             "username": session.username,
+            "role": session.role,
             "csrf_token": session.csrf_token,
         }
     except LoginRateLimitError as rle:
@@ -572,6 +626,8 @@ class SupportMessageRequest(BaseModel):
 
 class ApproveTicketRequest(BaseModel):
     operator_name: Optional[str] = Field("human_operator", description="Ignored in favor of authenticated operator")
+    environment: str = Field("staging", description="Target deploy environment (strictly staging only)")
+    dry_run: Optional[bool] = Field(None, description="Optional override for staging dry-run mode")
 
 class RejectTicketRequest(BaseModel):
     reason: str = Field(..., min_length=1, description="Mandatory reason for rejection")
@@ -581,9 +637,84 @@ class ToggleChannelRequest(BaseModel):
     enabled: bool = Field(..., description="Whether the channel background worker should run")
 
 
+class KillSwitchRequest(BaseModel):
+    enabled: bool = Field(..., description="True pauses all agent & deploy actions; False resumes")
+    reason: str = Field("", description="Optional reason shown across Support Desk UI")
+
+
 class CodingAgentRunRequest(BaseModel):
     allow_protected_paths: bool = Field(False, description="Explicit human override allowing protected paths")
     adapter_name: Optional[str] = Field(None, description="Optional coding agent adapter identifier")
+
+
+@app.get("/ops/status", status_code=status.HTTP_200_OK)
+def get_ops_status_endpoint():
+    """Read-only operational status: Kill Switch, daily AI token/cost budget, and DLQ count."""
+    from backend.cloud.budget import get_budget_status
+
+    dlq_rows = list_dead_letters(limit=50)
+    pending_dlq = sum(1 for row in dlq_rows if row.get("status") == "pending")
+    return {
+        "status": "SUCCESS",
+        "kill_switch": get_kill_switch_state(),
+        "ai_budget": get_budget_status(),
+        "dlq_pending_count": pending_dlq,
+        "dlq_total_count": len(dlq_rows),
+    }
+
+
+@app.post("/ops/kill-switch", status_code=status.HTTP_200_OK)
+def toggle_kill_switch_endpoint(
+    payload: KillSwitchRequest,
+    operator: OperatorSession = Depends(require_role("admin")),
+):
+    """Pause or resume all agent, coding, verification, and deploy actions (Admin + CSRF only)."""
+    state_out = set_kill_switch_state(
+        payload.enabled,
+        reason=payload.reason,
+        updated_by=f"{operator.username} ({operator.role})",
+    )
+    return {"status": "SUCCESS", "operator": operator.username, "role": operator.role, "kill_switch": state_out}
+
+
+@app.get("/ops/dlq", status_code=status.HTTP_200_OK)
+def list_dlq_endpoint():
+    """Return latest failed inbound messages captured in the Dead-Letter Queue."""
+    items = list_dead_letters(limit=50)
+    return {"status": "SUCCESS", "items": items, "pending_count": sum(1 for i in items if i.get("status") == "pending")}
+
+
+@app.post("/ops/dlq/{dlq_id}/retry", status_code=status.HTTP_200_OK)
+def retry_dlq_endpoint(
+    dlq_id: str,
+    operator: OperatorSession = Depends(require_role("admin")),
+):
+    """Retry processing a failed message from the Dead-Letter Queue (Admin + CSRF only)."""
+    from backend.support.service import retry_dead_letter_entry
+
+    try:
+        out = retry_dead_letter_entry(
+            dlq_id,
+            operator_name=operator.username,
+            operator_role=operator.role,
+        )
+        return {"status": "SUCCESS", "operator": operator.username, **out}
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(ve))
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=redact_secrets(str(exc)))
+
+
+@app.post("/ops/dlq/{dlq_id}/dismiss", status_code=status.HTTP_200_OK)
+def dismiss_dlq_endpoint(
+    dlq_id: str,
+    operator: OperatorSession = Depends(require_role("admin")),
+):
+    """Dismiss a Dead-Letter Queue item cleanly (Admin + CSRF only)."""
+    updated = update_dead_letter(dlq_id, status_val="dismissed")
+    if not updated:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"DLQ item '{dlq_id}' not found.")
+    return {"status": "SUCCESS", "operator": operator.username, "dlq": updated}
 
 
 @app.get("/support/channels", status_code=status.HTTP_200_OK)
@@ -599,9 +730,9 @@ def list_support_channels_endpoint():
 def toggle_support_channel_endpoint(
     channel_id: str,
     payload: ToggleChannelRequest,
-    operator: OperatorSession = Depends(require_operator_csrf),
+    operator: OperatorSession = Depends(require_role("admin")),
 ):
-    """Enables or pauses a specific Support Desk channel worker (authenticated operator + CSRF only)."""
+    """Enables or pauses a specific Support Desk channel worker (Admin + CSRF only)."""
     try:
         updated = channel_manager.toggle_channel(channel_id, payload.enabled)
         return {
@@ -654,12 +785,12 @@ def create_support_message_endpoint(payload: SupportMessageRequest):
         )
 
 @app.get("/support/tickets", status_code=status.HTTP_200_OK)
-def list_support_tickets_endpoint():
-    """Lists all support tickets ordered by latest creation date."""
+def list_support_tickets_endpoint(project: Optional[str] = None):
+    """Lists support tickets ordered by latest creation date, optionally filtered by target_project."""
     try:
         from backend.support.service import list_support_tickets
-        tickets = list_support_tickets()
-        return {"tickets": tickets, "total": len(tickets)}
+        tickets = list_support_tickets(project=project)
+        return {"tickets": tickets, "total": len(tickets), "project": project}
     except Exception as e:
         logger.error(f"Error listing support tickets: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
@@ -715,9 +846,9 @@ def get_ticket_verification_endpoint(ticket_id: str):
 @app.post("/support/tickets/{ticket_id}/verify", status_code=status.HTTP_200_OK)
 def verify_support_ticket_endpoint(
     ticket_id: str,
-    operator: OperatorSession = Depends(require_operator_csrf),
+    operator: OperatorSession = Depends(require_role("reviewer", "admin")),
 ):
-    """Trigger Playwright/API verification on a ticket (authenticated Web UI operator + CSRF only)."""
+    """Trigger Playwright/API verification on a ticket (Reviewer/Admin + CSRF only)."""
     try:
         from backend.support.service import run_ticket_verification
 
@@ -726,6 +857,8 @@ def verify_support_ticket_endpoint(
             "status": "PASS" if (out.get("verification_report") or {}).get("passed") else "FAIL",
             **out,
         }
+    except KillSwitchActiveError as kse:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(kse))
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
     except PermissionError as pe:
@@ -738,20 +871,31 @@ def verify_support_ticket_endpoint(
 def approve_support_ticket_endpoint(
     ticket_id: str,
     payload: ApproveTicketRequest = None,
-    operator: OperatorSession = Depends(require_operator_csrf),
+    operator: OperatorSession = Depends(require_role("reviewer", "admin")),
 ):
     """
-    Human-in-the-Loop Approval Gate (Authenticated Web UI operator + CSRF ONLY).
-    Channels, webhooks, and anonymous callers get 401/403.
+    Human-in-the-Loop Approval Gate (Reviewer or Admin + CSRF ONLY).
+    Viewer role, channels, webhooks, and anonymous callers get 401/403.
+    Only `staging` deployment environment is permitted; production deploys are rejected with 403.
     """
     try:
         from backend.support.service import approve_support_ticket
-        updated_ticket = approve_support_ticket(ticket_id, operator_name=operator.username)
+        deploy_env = payload.environment if payload else "staging"
+        deploy_dry_run = payload.dry_run if payload else None
+        updated_ticket = approve_support_ticket(
+            ticket_id,
+            operator_name=operator.username,
+            operator_role=operator.role,
+            deploy_environment=deploy_env,
+            deploy_dry_run=deploy_dry_run,
+        )
         return {
             "status": "SUCCESS",
-            "message": f"Remediation for ticket {ticket_id} approved by {operator.username}.",
+            "message": f"Remediation for ticket {ticket_id} approved by {operator.username} ({operator.role}).",
             "ticket": updated_ticket
         }
+    except KillSwitchActiveError as kse:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(kse))
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
     except PermissionError as pe:
@@ -764,10 +908,10 @@ def approve_support_ticket_endpoint(
 def reject_support_ticket_endpoint(
     ticket_id: str,
     payload: RejectTicketRequest,
-    operator: OperatorSession = Depends(require_operator_csrf),
+    operator: OperatorSession = Depends(require_role("reviewer", "admin")),
 ):
     """
-    Rejects the proposed remediation with a required reason (Authenticated Web UI + CSRF ONLY).
+    Rejects the proposed remediation with a required reason (Reviewer or Admin + CSRF ONLY).
     """
     if not (payload.reason or "").strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Rejection reason is required.")
@@ -777,10 +921,11 @@ def reject_support_ticket_endpoint(
             ticket_id,
             reason=payload.reason.strip(),
             operator_name=operator.username,
+            operator_role=operator.role,
         )
         return {
             "status": "REJECTED",
-            "message": f"Remediation for ticket {ticket_id} rejected by {operator.username}.",
+            "message": f"Remediation for ticket {ticket_id} rejected by {operator.username} ({operator.role}).",
             "ticket": updated_ticket
         }
     except ValueError as ve:
@@ -794,9 +939,9 @@ def reject_support_ticket_endpoint(
 def run_coding_agent_endpoint(
     ticket_id: str,
     payload: CodingAgentRunRequest = None,
-    operator: OperatorSession = Depends(require_operator_csrf),
+    operator: OperatorSession = Depends(require_role("reviewer", "admin")),
 ):
-    """Triggers Phase 3 Coding Agent + Phase 4 Verification (Authenticated Web UI + CSRF ONLY)."""
+    """Triggers Phase 3 Coding Agent + Phase 4 Verification (Reviewer or Admin + CSRF ONLY)."""
     try:
         from backend.support.service import trigger_coding_agent_for_ticket
         allow_prot = payload.allow_protected_paths if payload else False
@@ -806,6 +951,7 @@ def run_coding_agent_endpoint(
             allow_protected_paths=allow_prot,
             adapter_name=adapter_name,
             operator_name=operator.username,
+            operator_role=operator.role,
         )
         run_data = out.get("coding_agent_run") or {}
         return {
@@ -814,6 +960,8 @@ def run_coding_agent_endpoint(
             "verification_report": out.get("verification_report"),
             "ticket": out.get("ticket"),
         }
+    except KillSwitchActiveError as kse:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(kse))
     except ValueError as ve:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
     except PermissionError as pe:
@@ -826,7 +974,7 @@ def run_coding_agent_endpoint(
 @app.post("/support/tickets/{ticket_id}/sync-pr", status_code=status.HTTP_200_OK)
 def sync_ticket_pr_endpoint(
     ticket_id: str,
-    operator: OperatorSession = Depends(require_operator_csrf),
+    operator: OperatorSession = Depends(require_role("reviewer", "admin")),
 ):
     """Poll GitHub API on demand to detect merged/closed PR state for one ticket."""
     from backend.support.service import get_support_ticket
@@ -835,13 +983,83 @@ def sync_ticket_pr_endpoint(
     ticket = get_support_ticket(ticket_id)
     if not ticket:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Ticket '{ticket_id}' not found.")
-    return {"status": "SUCCESS", "operator": operator.username, **res, "ticket": ticket}
+    return {"status": "SUCCESS", "operator": operator.username, "role": operator.role, **res, "ticket": ticket}
 
 
 @app.post("/support/github/poll", status_code=status.HTTP_200_OK)
-def poll_open_prs_endpoint(operator: OperatorSession = Depends(require_operator_csrf)):
-    """Poll GitHub API for all tickets with open PRs (authenticated operator + CSRF)."""
-    return {"status": "SUCCESS", "operator": operator.username, **poll_open_prs_once()}
+def poll_open_prs_endpoint(operator: OperatorSession = Depends(require_role("reviewer", "admin"))):
+    """Poll GitHub API for all tickets with open PRs (Reviewer or Admin + CSRF)."""
+    return {"status": "SUCCESS", "operator": operator.username, "role": operator.role, **poll_open_prs_once()}
+
+
+@app.post("/api/teams/messages", status_code=status.HTTP_200_OK)
+@app.post("/webhooks/teams", status_code=status.HTTP_200_OK)
+async def teams_webhook_endpoint(request: Request):
+    """
+    Inbound Microsoft Teams Activity / Outgoing Webhook endpoint (M365 Agents SDK pattern).
+    Disabled (`503`) unless Teams credentials exist in `.env`.
+    Enforces Bearer JWT or Outgoing Webhook HMAC verification, replay protection, and allowlists.
+    """
+    from backend.support.channels.teams import TeamsAdapter, TeamsAuthError
+    from backend.support.service import (
+        ChannelPermissionError,
+        RateLimitExceededError,
+        ingest_channel_message,
+    )
+
+    adapter = TeamsAdapter()
+    if not adapter.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Microsoft Teams integration is disabled until credentials exist in .env (see docs/TEAMS_SETUP.md).",
+        )
+
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body.decode("utf-8") or "{}")
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON Teams payload.")
+
+    try:
+        adapter.verify_incoming_request(dict(request.headers), raw_body, payload=payload)
+    except TeamsAuthError as tae:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(tae))
+
+    delivery_id = str(payload.get("id") or request.headers.get("x-ms-request-id") or "").strip()
+    ts_val = payload.get("timestamp")
+    try:
+        check_and_record_webhook_delivery(
+            source="teams",
+            delivery_id=delivery_id,
+            timestamp_value=ts_val,
+        )
+    except (WebhookReplayError, StaleWebhookError) as rpe:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(rpe))
+
+    try:
+        norm = adapter.parse_incoming(payload)
+        if not norm.text:
+            return {"status": "ignored", "reason": "empty_activity_text"}
+        ticket = ingest_channel_message(
+            norm,
+            enforce_allowlist=True,
+            adapter=adapter,
+            notify_on_channel=True,
+        )
+        return {"status": "SUCCESS", "ticket_id": ticket.get("id"), "ticket_status": ticket.get("status"), "ticket": ticket}
+    except ChannelPermissionError as cpe:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(cpe))
+    except RateLimitExceededError as rle:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(rle))
+    except Exception as exc:
+        err_msg = redact_secrets(str(exc))
+        enqueue_dead_letter(
+            channel="teams",
+            payload=payload,
+            error_message=err_msg,
+            external_message_id=delivery_id or None,
+        )
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=err_msg)
 
 
 @app.post("/webhooks/github", status_code=status.HTTP_200_OK)
@@ -868,6 +1086,13 @@ async def github_webhook_endpoint(request: Request):
     except Exception:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON webhook payload.")
 
+    delivery_id = (request.headers.get("x-github-delivery") or "").strip()
+    if delivery_id:
+        try:
+            check_and_record_webhook_delivery(source="github", delivery_id=delivery_id)
+        except WebhookReplayError as wre:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(wre))
+
     event_name = (request.headers.get("x-github-event") or "").strip().lower()
     if event_name and event_name != "pull_request":
         return {"handled": False, "event": event_name}
@@ -879,7 +1104,7 @@ async def github_webhook_endpoint(request: Request):
 @app.post("/upload/csv", status_code=status.HTTP_200_OK)
 async def upload_csv_endpoint(
     file: UploadFile = File(...),
-    _operator: OperatorSession = Depends(require_operator_csrf),
+    _operator: OperatorSession = Depends(require_role("admin")),
 ):
     """Accepts CSV file upload, validates extension, and saves via active FileStore (data/ or GCS raw/)."""
     if not file.filename.lower().endswith(".csv"):
@@ -920,7 +1145,7 @@ async def upload_csv_endpoint(
 @app.post("/upload/documents", status_code=status.HTTP_200_OK)
 async def upload_documents_endpoint(
     files: List[UploadFile] = File(...),
-    _operator: OperatorSession = Depends(require_operator_csrf),
+    _operator: OperatorSession = Depends(require_role("admin")),
 ):
     """Accepts document files (.md, .txt, .pdf), saves via active FileStore (docs/ or GCS docs/), and auto-indexes."""
     from backend.cloud.factories import get_file_store
@@ -968,7 +1193,7 @@ async def upload_documents_endpoint(
     }
 
 @app.post("/pipeline/ingest-docs", status_code=status.HTTP_200_OK)
-def ingest_docs_endpoint(_operator: OperatorSession = Depends(require_operator_csrf)):
+def ingest_docs_endpoint(_operator: OperatorSession = Depends(require_role("admin"))):
     """Ingests and indexes all documents in docs/ (and GCS docs/) into active VectorStore."""
     global _SAMPLE_QUESTIONS_CACHE
     _SAMPLE_QUESTIONS_CACHE = None
@@ -1015,7 +1240,7 @@ def get_pipeline_status_endpoint():
     }
 
 @app.post("/pipeline/run", status_code=status.HTTP_200_OK)
-def run_pipeline_endpoint(_operator: OperatorSession = Depends(require_operator_csrf)):
+def run_pipeline_endpoint(_operator: OperatorSession = Depends(require_role("admin"))):
     """Executes the universal PySpark cleaning pipeline and document ingestion."""
     global _SAMPLE_QUESTIONS_CACHE
     _SAMPLE_QUESTIONS_CACHE = None
@@ -1093,8 +1318,17 @@ def list_projects_endpoint(store=Depends(get_code_store)):
             {
                 "name": cfg.name,
                 "local_path": cfg.local_path,
+                "clone_url": cfg.clone_url,
                 "default_branch": cfg.default_branch,
                 "cloud_index_allowed": cfg.cloud_index_allowed,
+                "allowed_repo": cfg.is_allowed_repo,
+                "github_repo": cfg.github_repo,
+                "github_token_env": cfg.github_token_env,
+                "github_token_configured": bool(cfg.get_scoped_github_token()),
+                "allowed_deploy_env": cfg.allowed_deploy_env,
+                "deploy_workflow": cfg.deploy_workflow,
+                "allowed_channels": cfg.allowed_channels,
+                "allowed_senders": cfg.allowed_senders,
                 "status": db_row.get("status", "database_unavailable" if db_error else "not_indexed"),
                 "last_commit_hash": db_row.get("last_commit_hash"),
                 "last_indexed_at": str(db_row["last_indexed_at"]) if db_row.get("last_indexed_at") else None,
@@ -1189,12 +1423,86 @@ def get_project_skipped_files_endpoint(name: str, store=Depends(get_code_store))
         )
 
 
+class ProjectConfigUpdateRequest(BaseModel):
+    default_branch: Optional[str] = None
+    allowed_deploy_env: Optional[str] = None
+    deploy_workflow: Optional[str] = None
+    github_token_env: Optional[str] = None
+    allowed_channels: Optional[List[str]] = None
+    allowed_senders: Optional[List[str]] = None
+    allowed_repo: Optional[bool] = None
+
+
+@app.get("/projects/{name}/config", status_code=status.HTTP_200_OK)
+def get_project_config_endpoint(name: str):
+    """Read-only sanitized repository configuration (env var name ONLY, never token value)."""
+    from project_init.config import get_project_config
+
+    try:
+        cfg = get_project_config(name)
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Project '{name}' not found.")
+    return {
+        "status": "SUCCESS",
+        "config": {
+            "name": cfg.name,
+            "local_path": cfg.local_path,
+            "clone_url": cfg.clone_url,
+            "default_branch": cfg.default_branch,
+            "allowed_repo": cfg.is_allowed_repo,
+            "github_repo": cfg.github_repo,
+            "github_token_env": cfg.github_token_env,
+            "github_token_configured": bool(cfg.get_scoped_github_token()),
+            "allowed_deploy_env": cfg.allowed_deploy_env,
+            "deploy_workflow": cfg.deploy_workflow,
+            "allowed_channels": cfg.allowed_channels,
+            "allowed_senders": cfg.allowed_senders,
+            "test_commands": cfg.test_commands,
+            "protected_paths": cfg.protected_paths,
+        },
+    }
+
+
+@app.put("/projects/{name}/config", status_code=status.HTTP_200_OK)
+def update_project_config_endpoint(
+    name: str,
+    payload: ProjectConfigUpdateRequest,
+    operator: OperatorSession = Depends(require_role("admin")),
+):
+    """Update non-secret multi-repo permissions & staging deploy config (Admin + CSRF only)."""
+    from project_init.config import update_project_config_entry
+
+    updates = payload.model_dump(exclude_none=True)
+    try:
+        cfg = update_project_config_entry(name, updates)
+        return {
+            "status": "SUCCESS",
+            "operator": operator.username,
+            "role": operator.role,
+            "config": {
+                "name": cfg.name,
+                "default_branch": cfg.default_branch,
+                "allowed_repo": cfg.is_allowed_repo,
+                "github_repo": cfg.github_repo,
+                "github_token_env": cfg.github_token_env,
+                "allowed_deploy_env": cfg.allowed_deploy_env,
+                "deploy_workflow": cfg.deploy_workflow,
+                "allowed_channels": cfg.allowed_channels,
+                "allowed_senders": cfg.allowed_senders,
+            },
+        }
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Project '{name}' not found.")
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+
+
 @app.post("/projects/{name}/index", status_code=status.HTTP_200_OK)
 def trigger_project_index_endpoint(
     name: str,
     payload: Optional[ProjectIndexRequest] = None,
     store=Depends(get_code_store),
-    _operator: OperatorSession = Depends(require_operator_csrf),
+    _operator: OperatorSession = Depends(require_role("admin")),
 ):
     """Trigger full or incremental indexing of project `name`."""
     from project_init.config import get_project_config

@@ -685,14 +685,24 @@ def run_coding_agent_for_ticket(
         if inj_reason:
             return _finish_refusal("refused", f"Untrusted instruction detected: {inj_reason}")
 
+    # Kill switch check before starting Coding Agent
+    try:
+        from backend.hardening import KillSwitchActiveError, assert_agents_not_paused
+        assert_agents_not_paused()
+    except KillSwitchActiveError as exc:
+        return _finish_refusal("refused", str(exc))
+
     # Enforce daily AI budget before starting workspace or calling LLM
     try:
         check_budget_available()
     except BudgetExceededError as exc:
         return _finish_refusal("budget_exceeded", str(exc), budget_stopped=True)
 
-    # Verify fine-grained GITHUB_TOKEN is scoped only to this single practice repo
-    gh = github_client or GitHubPrClient(practice_repo=cfg.github_repo)
+    # Verify fine-grained token referenced by `cfg.github_token_env` is scoped only to this repo
+    gh = github_client or GitHubPrClient(
+        practice_repo=cfg.github_repo,
+        token_env=cfg.github_token_env,
+    )
     try:
         gh.verify_scope()
     except TokenScopeError as exc:
@@ -702,12 +712,13 @@ def run_coding_agent_for_ticket(
     workspace = None
     try:
         workspace = create_isolated_workspace(
-            source_repo=cfg.root_path,
+            source_repo=cfg.root_path if cfg.local_path else None,
             ticket_id=ticket_id,
             summary=message[:60],
             base_branch=cfg.default_branch or "main",
             prefer_clone=prefer_clone,
             github_token=gh.token,
+            clone_url=cfg.clone_url,
         )
         tools = AllowlistedCodingTools(
             ticket_id=ticket_id,

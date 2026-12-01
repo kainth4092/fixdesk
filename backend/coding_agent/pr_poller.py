@@ -203,7 +203,10 @@ def poll_open_prs_once(
         project_name = str(ticket.get("target_project") or "fixdesk").strip()
         try:
             cfg = get_project_config(project_name)
-            gh = github_client or GitHubPrClient(practice_repo=cfg.github_repo)
+            gh = github_client or GitHubPrClient(
+                practice_repo=cfg.github_repo,
+                token_env=cfg.github_token_env,
+            )
             if not gh.is_live_configured() and github_client is None:
                 continue
             pr_state = gh.get_pull_request(int(pr_num))

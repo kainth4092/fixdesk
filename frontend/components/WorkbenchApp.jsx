@@ -96,11 +96,13 @@ export default function WorkbenchApp() {
 
   const [isAddDataModalOpen, setIsAddDataModalOpen] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [opsStatus, setOpsStatus] = useState(null);
   const [authState, setAuthState] = useState({
     loaded: false,
     configured: true,
     authenticated: false,
     username: null,
+    role: null,
     csrfToken: "",
   });
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
@@ -126,6 +128,17 @@ export default function WorkbenchApp() {
     });
   };
 
+  const fetchOpsStatus = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/ops/status`);
+      if (res.ok) {
+        setOpsStatus(await res.json());
+      }
+    } catch {
+      // optional hardening endpoint
+    }
+  };
+
   const fetchStatus = async () => {
     setIsStatusLoading(true);
     setStatusError(null);
@@ -134,6 +147,7 @@ export default function WorkbenchApp() {
       if (res.ok) {
         const data = await res.json();
         setSystemHealth(data);
+        fetchOpsStatus();
       } else {
         throw new Error(`Status endpoint returned HTTP ${res.status}`);
       }
@@ -283,6 +297,7 @@ export default function WorkbenchApp() {
             configured: Boolean(data.configured ?? true),
             authenticated: Boolean(data.authenticated),
             username: data.username || null,
+            role: data.role || null,
             csrfToken: data.csrf_token || "",
           });
         } else if (!cancelled) {
@@ -306,6 +321,16 @@ export default function WorkbenchApp() {
         });
       }
     }
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/ops/status`);
+        if (!cancelled && res.ok) {
+          setOpsStatus(await res.json());
+        }
+      } catch {
+        // ignore
+      }
+    })();
     (async () => {
       try {
         const res = await fetch(`${API_BASE}/support/tickets`);
@@ -760,13 +785,14 @@ export default function WorkbenchApp() {
                     ...prev,
                     authenticated: false,
                     username: null,
+                    role: null,
                     csrfToken: "",
                   }));
                 }}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xs border border-sage bg-sage-tint text-sage-ink font-mono text-[11px] font-bold cursor-pointer"
                 title="Sign out operator session"
               >
-                <span>{authState.username || "admin"}</span>
+                <span>{authState.username || "admin"} ({authState.role || "admin"})</span>
                 <LogOut className="w-3 h-3" strokeWidth={1.7} />
               </button>
             ) : (
@@ -802,6 +828,36 @@ export default function WorkbenchApp() {
 
         {/* Main Workspace Canvas */}
         <main className="flex-1 flex flex-col px-3 py-4 sm:px-6 lg:px-8 w-full min-w-0">
+          {(opsStatus?.kill_switch?.enabled || systemHealth?.kill_switch?.enabled) && (
+            <div
+              role="alert"
+              data-testid="kill-switch-banner"
+              className="mb-4 max-w-4xl mx-auto w-full px-3.5 py-2.5 rounded-xs border-[1.5px] border-seal bg-seal-tint text-seal-ink font-mono text-[11.5px] flex flex-wrap items-center justify-between gap-3"
+            >
+              <span>
+                <strong>KILL SWITCH ACTIVE — ALL AGENTS PAUSED:</strong>{" "}
+                {(opsStatus?.kill_switch?.reason || systemHealth?.kill_switch?.reason) ||
+                  "Automated runs, Coding Agent, Verification, and Staging Dispatch are paused."}
+              </span>
+              {authState.authenticated && authState.role === "admin" && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const r = await authFetch(`${API_BASE}/ops/kill-switch`, {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ enabled: false, reason: "Resumed by admin" }),
+                    }).catch(() => null);
+                    if (r && r.ok) fetchStatus();
+                  }}
+                  className="px-2.5 py-1 rounded-xs border border-seal bg-paper text-seal-ink font-bold uppercase text-[10.5px] cursor-pointer"
+                >
+                  Resume Agents
+                </button>
+              )}
+            </div>
+          )}
+
           {(systemHealth?.ai_budget?.warning_active || systemHealth?.ai_budget?.limit_reached) && (
             <div
               role="status"
@@ -936,6 +992,8 @@ export default function WorkbenchApp() {
               externalTicketId={externalTicketId}
               onClearExternalTicket={() => setExternalTicketId(null)}
               authState={authState}
+              opsStatus={opsStatus}
+              onRefreshOps={fetchOpsStatus}
               onOpenLogin={() => setIsAuthModalOpen(true)}
             />
           )}
@@ -966,7 +1024,7 @@ export default function WorkbenchApp() {
             />
           )}
 
-          {activeTab === "projects" && <ProjectsView />}
+          {activeTab === "projects" && <ProjectsView authState={authState} onOpenLogin={() => setIsAuthModalOpen(true)} />}
         </main>
       </div>
 

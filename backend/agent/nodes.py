@@ -72,9 +72,20 @@ def get_llm(cloud_allowed: bool = True):
 
 
 def _invoke_with_budget(llm_or_runnable: Any, messages: Any):
-    """Invoke a LangChain runnable while enforcing daily request/token budget accounting."""
+    """Invoke a LangChain runnable while enforcing backoff retries and daily budget accounting."""
+    from backend.hardening import GeminiRateLimitError, is_rate_limit_error, retry_with_backoff
+
     check_budget_available()
-    resp = llm_or_runnable.invoke(messages)
+    try:
+        resp = retry_with_backoff(
+            lambda: llm_or_runnable.invoke(messages),
+            max_attempts=3,
+            base_delay=0.4,
+        )
+    except Exception as exc:
+        if is_rate_limit_error(exc):
+            raise GeminiRateLimitError("Gemini API rate limit reached; using deterministic fallback.") from exc
+        raise
     in_chars = sum(len(str(m)) for m in messages) if isinstance(messages, list) else len(str(messages))
     out_chars = len(str(getattr(resp, "content", resp)))
     record_ai_usage(requests=1, input_chars=in_chars, output_chars=out_chars)

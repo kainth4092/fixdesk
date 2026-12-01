@@ -530,7 +530,10 @@ def _post_pr_verification_summary(
     pr_num = coding_run.get("pr_number")
     if not pr_num:
         return
-    gh = github_client or GitHubPrClient(practice_repo=cfg.github_repo)
+    gh = github_client or GitHubPrClient(
+        practice_repo=cfg.github_repo,
+        token_env=cfg.github_token_env,
+    )
     ui_base = (os.environ.get("FRONTEND_PUBLIC_URL") or "http://localhost:3000").rstrip("/")
     ticket_id = str(ticket.get("id") or "")
     evidence_link = f"{ui_base}/?ticket={ticket_id}"

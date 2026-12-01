@@ -151,3 +151,52 @@ When `GITHUB_WEBHOOK_SECRET` is unset, `POST /webhooks/github` remains disabled 
 
 ### 44. What does `AUTO_MERGE_ON_APPROVAL` do and what is its safe default?
 It defaults strictly to **`false`**, meaning Web UI approval marks the PR accepted in GitHub (`post_pr_comment`), updates status to `approved`, and notifies the channel while a human clicks Merge on GitHub. Only if an admin explicitly enables `AUTO_MERGE_ON_APPROVAL=true` in config **and** GitHub check-runs/commit statuses all pass does FixDesk call `merge_pull_request` after human UI approval.
+
+---
+
+## Phase 5: Security, Scaling, Cost & Failure Handling (15 Questions)
+
+### 45. Why did FixDesk adopt the Microsoft 365 Agents SDK pattern instead of the legacy Bot Framework SDK?
+Microsoft officially archived the legacy `botbuilder-*` Bot Framework SDK (servicing ended December 31, 2025) and recommends the **Microsoft 365 Agents SDK** (`microsoft-agents-hosting-core`, `microsoft-agents-activity`, `microsoft-agents-authentication-msal`). Our `TeamsAdapter` verifies Entra ID / Bot Connector RS256 JWKS JWTs (`aud`, `iss`, `tid`, `exp`) using `PyJWT` + `cryptography`, enforces fail-closed allowlists, and remains disabled (`503`) unless Teams credentials exist in `.env`.
+
+### 46. How do you ensure the AI Dev Teammate can NEVER deploy code to production?
+FixDesk implements three redundant barriers: (1) `projects.yaml` loader (`validate_allowed_deploy_env`) throws a `ValueError` if `"prod"`, `"production"`, or `"live"` is configured; (2) `deploy_agent_node` immediately rejects production deploy messages without issuing an `approval_token`; and (3) `trigger_staging_deploy` / `POST /support/tickets/{id}/approve` raise `ProductionDeployForbiddenError` (`403`) for any target other than `"staging"`, plus default to `STAGING_DEPLOY_DRY_RUN=true`.
+
+### 47. Why use `workflow_dispatch` on a protected GitHub Environment instead of storing SSH keys or cloud credentials inside FixDesk?
+Holding SSH keys or deploy secrets inside the support app makes it a high-value lateral-movement target. Dispatching `workflow_dispatch` with a single-repo fine-grained PAT (`Actions` / `Contents` scope, zero admin) delegates the actual deploy to GitHub Actions' `staging` environment where GitHub enforces required human reviewers and environment-scoped OIDC credentials.
+
+### 48. How does FixDesk prevent webhook replay attacks on both GitHub and Microsoft Teams?
+Every verified webhook delivery passes through `check_and_record_webhook_delivery` (`backend/hardening.py`). It checks timestamp freshness (`<= 300s` when provided) and atomically inserts `(source, delivery_id)` (`X-GitHub-Delivery` or Teams Activity `id`) into a PostgreSQL primary-key table `webhook_deliveries` (`ON CONFLICT DO NOTHING`), rejecting duplicate deliveries with `409 Conflict`.
+
+### 49. How are multiple repositories isolated from each other in `projects.yaml` and PostgreSQL?
+Each entry in `projects.yaml` defines its own `local_path`/`clone_url`, `test_commands`, `protected_paths`, `allowed_channels`, `allowed_senders`, `allowed_deploy_env`, and `github_token_env` (env var name only; raw tokens are rejected at load time). Messages map by channel first and keywords second (flagging ambiguous matches to `needs_triage`), tickets carry `target_project`, Code RAG queries filter `WHERE project = %s`, and `AllowlistedCodingTools` / `resolve_safe_path` confine edits strictly inside the target worktree.
+
+### 50. How does RBAC prevent privilege escalation while keeping Phase 4 UX fast?
+Session tokens signed with `HMAC-SHA256` embed `role` (`viewer`, `reviewer`, `admin`). FastAPI's `require_role(...)` dependency always runs `require_operator_csrf` (cookie check + constant-time `X-CSRF-Token` check + API sliding-window rate limiter) before verifying role membership—blocking `viewer` on all mutations (`403`), restricting `reviewer` from changing channels/Kill Switch/repo config (`403`), and recording username + role on every `audit_log` row.
+
+### 51. What happens when a third-party channel delivery or classification crashes unexpectedly?
+Rather than silently dropping inbound incidents, `ChannelManager._handle_incoming` and `/api/teams/messages` catch unexpected failures, redact secrets (`redact_secrets`), and insert the payload + error context into the PostgreSQL `dead_letter_queue` table. An `admin` can inspect `/ops/dlq` in the UI and click **Retry** (re-ingesting cleanly once the transient outage clears) or **Dismiss**.
+
+### 52. How does the UI Kill Switch work during an active incident or runaway loop?
+Toggling **Kill Switch** (`POST /ops/kill-switch`, `admin` + CSRF) writes `enabled=true` to `system_settings` and logs `KILL_SWITCH_ENABLED` in `audit_log`. Before executing `/chat`, Coding Agent worktrees, Playwright verification, or Staging deploys, `assert_agents_not_paused()` raises `KillSwitchActiveError` (`503`), while `/healthz`, `/readyz`, read-only views, and the admin resume endpoint remain active so operators never lock themselves out.
+
+### 53. How does FixDesk handle Gemini `429 ResourceExhausted` rate limits cleanly without crashing user workflows?
+All Gemini Developer API and Vertex AI calls (`local_impl.py`, `gcp_ai.py`, `nodes.py`, `support_nodes.py`) execute inside `retry_with_backoff` (exponential backoff for transient network/429 errors). If quota remains exhausted, `GeminiRateLimitError` is caught cleanly at the agent layer so Support Desk falls back to deterministic heuristic routing/synthesis and surfaces clear status rather than leaking stack traces.
+
+### 54. How do daily request, token, and USD cost budgets work together in `backend/cloud/budget.py`?
+Every LLM/embedding call checks `check_budget_available()` first and updates `data/.budget_state.json` via `record_ai_usage()` afterward, computing both token totals and estimated USD cost (`AI_COST_PER_1M_INPUT_TOKENS_USD` / `OUTPUT`). Crossing `AI_BUDGET_WARN_RATIO` (`0.8`) triggers a UI warning banner (`alert_level="warning"`), while exceeding `AI_DAILY_REQUEST_LIMIT`, `AI_DAILY_TOKEN_LIMIT`, or `AI_DAILY_COST_LIMIT_USD` raises `BudgetExceededError` (`alert_level="exceeded"`) and pauses live AI calls until the UTC/local date rolls over.
+
+### 55. Why use structured redacted JSON logs (`JsonRedactingFormatter`) in productionization?
+Plain multi-line logs break log aggregators (Cloud Logging, Datadog, CloudWatch) and risk leaking `GITHUB_TOKEN`, Slack tokens, or Postgres URLs from exception messages. `JsonRedactingFormatter` emits single-line structured JSON (`timestamp`, `level`, `logger`, `message`, extra context) while scrubbing every string field with `redact_secrets()`.
+
+### 56. What is the difference between `/healthz` and `/readyz`?
+`/healthz` is a zero-dependency process liveness probe returning `200 {"status": "alive"}` so orchestrators only restart hung processes. `/readyz` verifies PostgreSQL connectivity (`503` if DB is down), `pgvector` readiness, daily budget status, and Kill Switch state (`"paused"` when Kill Switch is active) so load balancers stop routing work to unready instances without crashing containers.
+
+### 57. Why are `MemorySaver` checkpoints and `.env` auth hashes flagged as scaling limits in `ROADMAP.md`?
+Both are intentionally lightweight for a single-node / laptop workbench: `MemorySaver` stores graph pause state in one Python process's RAM, and `.env` scrypt hashes support a small known operator roster (`viewer`, `reviewer`, `admin`). Scaling to multiple horizontal backend replicas requires PostgreSQL-backed LangGraph checkpoints (`PostgresSaver`) and enterprise OIDC/SSO identity mapping.
+
+### 58. How do you prevent prompt injection or malicious PR diffs from modifying CI/CD or security rules?
+Two layers enforce containment: `detect_untrusted_injection` blocks prompt overrides and channel approval commands at intake, and `AllowlistedCodingTools` / `check_protected_write` blocks the Coding Agent from reading `.env*`/keys or writing `.github/workflows/**`, dependency lockfiles, auth/security files, or destructive SQL (`DROP`/`TRUNCATE`) regardless of what the ticket or retrieved code says.
+
+### 59. How do you verify dependency and secret hygiene continuously before releasing?
+Frontend dependencies are audited with `npm audit` (resolving `cross-spawn` via `npm audit fix` to `0 vulnerabilities`), Python backend dependencies in `backend/requirements.txt` are verified with `pip-audit` (`No known vulnerabilities found`), and `scripts/secret_scan.py` scans both tracked files and git commit history to ensure zero API keys, PATs, or `.env` files enter version control.

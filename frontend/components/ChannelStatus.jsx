@@ -46,6 +46,7 @@ export default function ChannelStatus({
   onRetry = null,
   togglingChannelId = null,
   onToggleChannel = () => {},
+  canManageChannels = true,
 }) {
   return (
     <section
@@ -88,7 +89,7 @@ export default function ChannelStatus({
           {channels.map((ch) => {
             const { Icon } = getChannelInfo(ch.id);
             const isToggling = togglingChannelId === ch.id;
-            const isTeamsStub = ch.id === "teams";
+            const switchDisabled = isToggling || !canManageChannels || !ch.configured;
 
             return (
               <div
@@ -116,17 +117,19 @@ export default function ChannelStatus({
                     role="switch"
                     aria-checked={Boolean(ch.enabled)}
                     aria-label={`Toggle ${ch.name} channel`}
-                    disabled={isToggling || isTeamsStub}
+                    disabled={switchDisabled}
                     onClick={() => onToggleChannel(ch.id, !ch.enabled)}
                     title={
-                      isTeamsStub
-                        ? "Microsoft Teams requires Azure Bot setup (see docs/TEAMS_SETUP.md)"
+                      !canManageChannels
+                        ? "Admin role required to toggle channels"
+                        : !ch.configured
+                        ? `${ch.name} not configured in .env`
                         : ch.enabled
                         ? `Pause ${ch.name}`
                         : `Enable ${ch.name}`
                     }
                     className={`relative inline-flex items-center h-5 w-9 rounded-xs border transition-colors shrink-0 ${
-                      isTeamsStub
+                      switchDisabled
                         ? "bg-sunken border-grid opacity-50 cursor-not-allowed"
                         : ch.enabled
                         ? "bg-sage border-sage cursor-pointer"
@@ -135,7 +138,7 @@ export default function ChannelStatus({
                   >
                     <span
                       className={`inline-block w-3.5 h-3.5 rounded-xs bg-raised border border-ink/30 transition-transform ${
-                        ch.enabled && !isTeamsStub ? "translate-x-4" : "translate-x-0.5"
+                        ch.enabled && ch.configured ? "translate-x-4" : "translate-x-0.5"
                       }`}
                     />
                   </button>

@@ -74,6 +74,7 @@ class AllowlistedCodingTools:
         self.project_cfg = project_cfg
         self.github_client = github_client or GitHubPrClient(
             practice_repo=project_cfg.github_repo,
+            token_env=project_cfg.github_token_env,
         )
         self.allow_protected_paths = bool(allow_protected_paths)
         self.audit_callback = audit_callback

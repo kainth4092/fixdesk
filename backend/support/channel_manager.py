@@ -58,7 +58,7 @@ class ChannelManager:
         "teams": {
             "id": "teams",
             "name": "Microsoft Teams",
-            "mode": "Webhook Stub",
+            "mode": "M365 Agents Webhook",
             "docs_hint": "docs/TEAMS_SETUP.md",
         },
     }
@@ -92,8 +92,15 @@ class ChannelManager:
             st["configured"] = configured
             st["allowlist_count"] = allow_count
             if channel_id == "teams":
-                st["status"] = "not_configured"
-                st["error_reason"] = "Requires Azure Bot registration & public HTTPS endpoint (see docs/TEAMS_SETUP.md)."
+                if not configured:
+                    st["status"] = "not_configured"
+                    st["error_reason"] = "Disabled until Teams credentials exist in .env (see docs/TEAMS_SETUP.md)."
+                elif not st["enabled"]:
+                    st["status"] = "paused"
+                    st["error_reason"] = None
+                else:
+                    st["status"] = "connected"
+                    st["error_reason"] = None
             elif not configured:
                 st["status"] = "not_configured"
                 st["error_reason"] = None
@@ -128,7 +135,18 @@ class ChannelManager:
         except RateLimitExceededError as rate_err:
             logger.warning(f"[{channel_id}] Rate limit triggered: {redact_secrets(str(rate_err))}")
         except Exception as e:
-            logger.error(f"[{channel_id}] Failed processing inbound message: {redact_secrets(str(e))}", exc_info=True)
+            err_clean = redact_secrets(str(e))
+            logger.error(f"[{channel_id}] Failed processing inbound message: {err_clean}", exc_info=True)
+            try:
+                from backend.hardening import enqueue_dead_letter
+
+                enqueue_dead_letter(
+                    channel=channel_id,
+                    payload=raw_payload,
+                    error_message=err_clean,
+                )
+            except Exception as dlq_err:
+                logger.warning(f"[{channel_id}] Could not enqueue dead-letter item: {redact_secrets(str(dlq_err))}")
 
     def start_channel(self, channel_id: str) -> None:
         if channel_id not in self._state:
@@ -136,7 +154,10 @@ class ChannelManager:
         adapter = self._refresh_config_flags(channel_id)
 
         if channel_id == "teams":
-            logger.info("Microsoft Teams channel skipped: stub only (see docs/TEAMS_SETUP.md).")
+            if not adapter.is_configured():
+                logger.info("Microsoft Teams channel disabled: credentials not configured in .env (see docs/TEAMS_SETUP.md).")
+            else:
+                logger.info("Microsoft Teams webhook adapter enabled (waiting for signed POST /api/teams/messages).")
             return
 
         if not adapter.is_configured():

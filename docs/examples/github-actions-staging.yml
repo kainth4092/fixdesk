@@ -1,0 +1,53 @@
+# Documentation Example ONLY — DO NOT place automatically in .github/workflows without configuring a protected 'staging' GitHub Environment.
+# In GitHub: Settings -> Environments -> New environment "staging" -> Enable "Required reviewers".
+# FixDesk only triggers `workflow_dispatch` targeting `staging` after human UI reviewer/admin approval.
+
+name: Staging Deploy (Example)
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment (strictly staging only)
+        required: true
+        default: staging
+      ticket_id:
+        description: FixDesk Ticket ID that authorized this staging dispatch
+        required: true
+      approved_by:
+        description: FixDesk UI reviewer/admin username
+        required: true
+      dry_run:
+        description: Dry-run flag ('true' prints plan only)
+        required: false
+        default: "true"
+
+jobs:
+  deploy-staging:
+    if: ${{ inputs.environment == 'staging' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: https://staging.example.com
+    steps:
+      - name: Reject non-staging targets
+        run: |
+          if [ "${{ inputs.environment }}" != "staging" ]; then
+            echo "Only staging environment is permitted."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run build & smoke checks
+        run: |
+          echo "Ticket: ${{ inputs.ticket_id }} approved by ${{ inputs.approved_by }} (dry_run=${{ inputs.dry_run }})"
+
+      - name: Deploy to staging (or print dry-run plan)
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            echo "[DRY-RUN] Would deploy ${{ github.sha }} to staging environment."
+          else
+            echo "Executing configured CI staging deployment hook here via GitHub Environment Secrets."
+          fi

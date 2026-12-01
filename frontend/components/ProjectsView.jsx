@@ -19,13 +19,21 @@ import { authFetch } from "../lib/apiClient";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
-export default function ProjectsView() {
+export default function ProjectsView({
+  authState = { authenticated: false, role: null },
+  onOpenLogin = () => {},
+}) {
   const [projects, setProjects] = useState([]);
   const [selectedName, setSelectedName] = useState(null);
   const [indexStatus, setIndexStatus] = useState(null);
   const [fileTree, setFileTree] = useState([]);
   const [skippedFiles, setSkippedFiles] = useState([]);
   const [dbError, setDbError] = useState(null);
+  const [isSavingConfig, setIsSavingConfig] = useState(false);
+  const [configNotice, setConfigNotice] = useState(null);
+  const [deployEnvDraft, setDeployEnvDraft] = useState("staging");
+  const [workflowDraft, setWorkflowDraft] = useState("deploy-staging.yml");
+  const [tokenEnvDraft, setTokenEnvDraft] = useState("GITHUB_TOKEN");
 
   const [isLoadingProjects, setIsLoadingProjects] = useState(true);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
@@ -208,6 +216,42 @@ export default function ProjectsView() {
     projects.find((p) => p.name === selectedName) || indexStatus || null;
   const activeChunks = askResult?.chunks || [];
   const focusedChunk = activeChunks[activeChunkIndex] || null;
+  const isAdmin = String(authState?.role || "").toLowerCase() === "admin";
+
+  const handleSaveRepoConfig = async (e) => {
+    e.preventDefault();
+    if (!selectedName) return;
+    if (!authState?.authenticated) {
+      onOpenLogin();
+      return;
+    }
+    setIsSavingConfig(true);
+    setConfigNotice(null);
+    try {
+      const res = await authFetch(
+        `${API_BASE}/projects/${encodeURIComponent(selectedName)}/config`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            allowed_deploy_env: deployEnvDraft,
+            deploy_workflow: workflowDraft,
+            github_token_env: tokenEnvDraft,
+          }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.detail || `HTTP ${res.status}`);
+      }
+      setConfigNotice({ type: "success", text: `Saved config for ${selectedName}.` });
+      await fetchProjects();
+    } catch (err) {
+      setConfigNotice({ type: "error", text: err?.message || "Failed updating config." });
+    } finally {
+      setIsSavingConfig(false);
+    }
+  };
 
   return (
     <div className="h-full overflow-y-auto px-4 md:px-7 py-5 pb-24 md:pb-8">
@@ -447,6 +491,25 @@ export default function ProjectsView() {
                     >
                       Indexed Tree ({fileTree.length})
                     </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={detailSubtab === "config"}
+                      onClick={() => {
+                        setDetailSubtab("config");
+                        setDeployEnvDraft(activeProject.allowed_deploy_env || "staging");
+                        setWorkflowDraft(activeProject.deploy_workflow || "deploy-staging.yml");
+                        setTokenEnvDraft(activeProject.github_token_env || "GITHUB_TOKEN");
+                        setConfigNotice(null);
+                      }}
+                      className={`px-2.5 py-1 rounded-xs font-mono text-[11px] border cursor-pointer ${
+                        detailSubtab === "config"
+                          ? "border-ink bg-highlighter-wash text-ink font-bold"
+                          : "border-grid bg-raised text-muted hover:text-ink"
+                      }`}
+                    >
+                      Repo Config
+                    </button>
                   </div>
 
                   <div className="font-mono text-[10px] text-muted">
@@ -676,6 +739,99 @@ export default function ProjectsView() {
                           </tbody>
                         </table>
                       </div>
+                    )}
+                  </div>
+                )}
+                {/* TAB 4: MULTI-REPO PERMISSIONS & STAGING CONFIG */}
+                {detailSubtab === "config" && (
+                  <div className="p-4 space-y-3" data-testid="repo-config-tab">
+                    <div className="p-3 rounded-xs border border-grid bg-paper font-mono text-[11px] grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div>
+                        <span className="text-muted">GitHub Slug:</span>{" "}
+                        <strong className="text-ink">{activeProject.github_repo || "—"}</strong>
+                      </div>
+                      <div>
+                        <span className="text-muted">Token Env Var (Name Only):</span>{" "}
+                        <strong className="text-ink">{activeProject.github_token_env || "GITHUB_TOKEN"}</strong>{" "}
+                        ({activeProject.github_token_configured ? "set" : "unset"})
+                      </div>
+                      <div>
+                        <span className="text-muted">Allowed Channels:</span>{" "}
+                        <strong className="text-ink">{(activeProject.allowed_channels || ["*"]).join(", ")}</strong>
+                      </div>
+                      <div>
+                        <span className="text-muted">Allowed Deploy Env:</span>{" "}
+                        <strong className="text-ink">{activeProject.allowed_deploy_env || "staging"}</strong>
+                      </div>
+                    </div>
+
+                    {configNotice && (
+                      <div
+                        role="status"
+                        className={`p-2.5 rounded-xs border font-mono text-xs ${
+                          configNotice.type === "success"
+                            ? "border-sage bg-sage-tint text-sage-ink"
+                            : "border-seal bg-seal-tint text-seal-ink"
+                        }`}
+                      >
+                        {configNotice.text}
+                      </div>
+                    )}
+
+                    {authState?.authenticated && !isAdmin ? (
+                      <div className="p-3 rounded-xs border border-amber bg-amber-tint font-mono text-xs text-amber-ink">
+                        Admin role required to edit repository permissions or deploy config (signed in as {authState.role}).
+                      </div>
+                    ) : (
+                      <form onSubmit={handleSaveRepoConfig} className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div>
+                          <label htmlFor="cfg-deploy-env" className="block font-mono text-[10px] font-bold uppercase text-muted mb-1">
+                            Deploy Env (No Prod)
+                          </label>
+                          <select
+                            id="cfg-deploy-env"
+                            value={deployEnvDraft}
+                            onChange={(e) => setDeployEnvDraft(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-xs border border-grid bg-paper text-xs font-mono text-ink"
+                          >
+                            <option value="staging">staging</option>
+                            <option value="none">none</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label htmlFor="cfg-workflow" className="block font-mono text-[10px] font-bold uppercase text-muted mb-1">
+                            Staging Workflow
+                          </label>
+                          <input
+                            id="cfg-workflow"
+                            type="text"
+                            value={workflowDraft}
+                            onChange={(e) => setWorkflowDraft(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-xs border border-grid bg-paper text-xs font-mono text-ink"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="cfg-token-env" className="block font-mono text-[10px] font-bold uppercase text-muted mb-1">
+                            Token Env Var Name
+                          </label>
+                          <input
+                            id="cfg-token-env"
+                            type="text"
+                            value={tokenEnvDraft}
+                            onChange={(e) => setTokenEnvDraft(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-xs border border-grid bg-paper text-xs font-mono text-ink"
+                          />
+                        </div>
+                        <div className="sm:col-span-3 flex justify-end">
+                          <button
+                            type="submit"
+                            disabled={isSavingConfig}
+                            className="px-3.5 py-1.5 rounded-xs border border-ink bg-ink text-paper font-mono text-xs font-bold uppercase cursor-pointer disabled:opacity-50"
+                          >
+                            {isSavingConfig ? "Saving..." : "Save Repo Config"}
+                          </button>
+                        </div>
+                      </form>
                     )}
                   </div>
                 )}

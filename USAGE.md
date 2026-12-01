@@ -221,3 +221,27 @@ Run the autonomous Coding Agent locally on your laptop (never on `< 1 GB` RAM EC
    - Approving leaves the PR unmerged for human merge in GitHub (`AUTO_MERGE_ON_APPROVAL=false` default).
    - **Laptop PR Polling**: `PrPollerWorker` polls GitHub every `60s` (`PR_POLL_INTERVAL_SECONDS=60`) while at least one FixDesk PR is open, detects when you merge or close the PR in GitHub, updates ticket status (`merged` / `closed`), writes `audit_log`, and sends the final thread reply.
    - **Optional EC2 Signed Webhook**: When deploying somewhere with a public HTTPS URL, set `GITHUB_WEBHOOK_SECRET` in `.env` to enable `POST /webhooks/github` (`X-Hub-Signature-256` verified). When unset, `/webhooks/github` stays disabled cleanly (`HTTP 503`).
+
+---
+
+## 9. Phase 5: Teams, Staging Deploy, Multi-Repo, Roles & Hardening
+
+1. **Roles (`viewer`, `reviewer`, `admin`)**:
+   - Create hashed role passwords locally without printing secrets:
+     ```bash
+     .venv/bin/python3 -m backend.auth --set-password --username admin --role admin
+     .venv/bin/python3 -m backend.auth --set-password --username reviewer --role reviewer
+     .venv/bin/python3 -m backend.auth --set-password --username viewer --role viewer
+     ```
+   - `viewer` is read-only; `reviewer` can approve/reject PRs, run Coding Agent, verify, and trigger staging deploys; `admin` manages settings, Kill Switch, channels, DLQ retries, and repo configs.
+2. **Staging-Only Deploy (`STAGING_DEPLOY_DRY_RUN=true`)**:
+   - Deploy requests stage a plan (`deploy-staging.yml` on `staging` only — zero production path exists).
+   - Approving in the Web UI as `reviewer` or `admin` prints a dry-run CI `workflow_dispatch` plan by default (`STAGING_DEPLOY_DRY_RUN=true`), logs `STAGING_DEPLOY_DISPATCHED`, and posts manual rollback instructions in the thread.
+   - Sample workflow lives in [`docs/examples/github-actions-staging.yml`](docs/examples/github-actions-staging.yml) (not `.github/workflows/`).
+3. **Microsoft Teams (Microsoft 365 Agents SDK Pattern)**:
+   - Disabled (`503`) by default unless `TEAMS_APP_ID`/`TEAMS_APP_SECRET` (or `TEAMS_WEBHOOK_HMAC_SECRET`) are set. See [`docs/TEAMS_SETUP.md`](docs/TEAMS_SETUP.md).
+4. **Multi-Repo Configuration (`projects.yaml`)**:
+   - Configure multiple entries with `local_path` or `clone_url`, `default_branch`, `test_commands`, `protected_paths`, `allowed_channels`, `allowed_senders`, `allowed_deploy_env` (`staging` or `none`), and `github_token_env` (env var **name** only, never raw token).
+5. **Hardening, Kill Switch & Audits**:
+   - Toggle **Kill Switch** in Support Desk (`admin` only) to pause all agent/deploy actions; check `/healthz` and `/readyz`, inspect `Dead-Letter Queue (DLQ)`, monitor daily AI token + USD cost budgets, and run `scripts/secret_scan.py`.
+   - Security threat model & cloud architecture guides: [`SECURITY.md`](SECURITY.md), [`docs/DEPLOY_GCP.md`](docs/DEPLOY_GCP.md), [`docs/DEPLOY_AWS.md`](docs/DEPLOY_AWS.md), and [`ROADMAP.md`](ROADMAP.md).

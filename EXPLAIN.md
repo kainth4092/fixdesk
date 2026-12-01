@@ -90,3 +90,16 @@ Think of FixDesk Phase 4 like a **hospital surgical checklist**:
 
 3. **Laptop Merge Detection Without Public Ports (`pr_poller.py`):**
    - Because your laptop has no public inbound URL for GitHub webhooks, FixDesk checks GitHub's PR API every **60 seconds** *only while open PRs exist*. As soon as you click **Merge** in GitHub, FixDesk marks the ticket **`merged`**, records it in `audit_log`, and replies in the original chat thread. An optional HMAC-SHA256 verified `/webhooks/github` endpoint stays dormant until `GITHUB_WEBHOOK_SECRET` is configured.
+
+---
+
+## What Changed in Phase 5? (Teams, Staging Deploy, Multiple Repos, Roles & Hardening)
+
+1. **Microsoft Teams Adapter (Locked Until IT Approves):**
+   - Just like Slack and Telegram, Teams can now open tickets and receive replies — except Microsoft requires Azure Bot registration, IT approval, and a public HTTPS URL. FixDesk validates Microsoft's security signatures (using the modern Microsoft 365 Agents SDK approach) and stays turned off by default until your company IT team supplies those credentials.
+2. **Staging-Only Deploy Trigger (With Dry-Run Safety Belt):**
+   - Think of **Staging** as a rehearsal stage and **Production** as the live show. FixDesk can *never* deploy to the live show (there is literally no production deploy code path!). After a human **Reviewer** or **Admin** clicks **Approve Staging Deploy**, FixDesk prepares a safe **DRY-RUN** (or triggers your GitHub Actions `staging` workflow) and posts step-by-step manual rollback notes in the chat thread.
+3. **Multiple Repositories Without Cross-Contamination:**
+   - Think of each repo in `projects.yaml` as its own sealed filing cabinet: each repo can have its own allowed channels, allowed senders, GitHub token env-variable name (never the password itself!), test commands, and tickets. If a message doesn't clearly specify which repo it means, FixDesk stops and asks instead of guessing.
+4. **Roles (`Viewer`, `Reviewer`, `Admin`) + Hardening (`Kill Switch` & `DLQ`):**
+   - **Viewer** can watch safely without changing anything. **Reviewer** can inspect and approve/reject fixes or staging deploys. **Admin** (you) holds the master controls: channels, settings, repo config, **Dead-Letter Queue** retries for failed messages, and the **Kill Switch** emergency stop button that freezes all agent runs immediately.

@@ -30,7 +30,7 @@ from mcp_server.support_tools import get_db_connection
 logger = logging.getLogger("support_service")
 logger.setLevel(logging.INFO)
 
-LIVE_EXTERNAL_CHANNELS = {"telegram", "email", "slack"}
+LIVE_EXTERNAL_CHANNELS = {"telegram", "email", "slack", "teams"}
 _SCHEMA_MIGRATED = False
 
 
@@ -78,6 +78,7 @@ def ensure_support_channel_columns(force: bool = False) -> None:
             "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;",
             "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS merged_by VARCHAR(128);",
             "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS merged_at TIMESTAMPTZ;",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS deploy_status JSONB DEFAULT '{}'::jsonb;",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_support_tickets_channel_ext_id ON support_tickets(channel, external_message_id) WHERE external_message_id IS NOT NULL;",
             "CREATE INDEX IF NOT EXISTS idx_support_tickets_channel_thread ON support_tickets(channel, thread_id) WHERE thread_id IS NOT NULL;",
             "CREATE INDEX IF NOT EXISTS idx_support_tickets_sender_rate ON support_tickets(channel, sender_id, created_at);",
@@ -86,6 +87,11 @@ def ensure_support_channel_columns(force: bool = False) -> None:
             cur.execute(stmt)
         cur.close()
         _SCHEMA_MIGRATED = True
+        try:
+            from backend.hardening import ensure_hardening_tables
+            ensure_hardening_tables(force=force)
+        except Exception:
+            pass
     except Exception as e:
         logger.warning(f"Could not verify support_tickets channel columns: {redact_secrets(str(e))}")
     finally:
@@ -278,17 +284,27 @@ def ingest_channel_message(
     enforce_allowlist: bool = False,
     adapter: Optional[ChannelAdapter] = None,
     notify_on_channel: bool = True,
+    config_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Central entry point for ALL support messages (UI, Webhook API, Email, Slack):
+    Central entry point for ALL support messages (UI, Webhook API, Email, Slack, Teams):
     1. Normalizes payload into NormalizedChannelMessage.
-    2. Checks allowlist (when enforce_allowlist=True).
-    3. Deduplicates by (channel, external_message_id).
-    4. Enforces per-sender hourly rate limiting.
-    5. Checks untrusted message text for prompt injection / destructive directives.
-    6. Inserts ticket and executes support_graph (up to approval gate or reply).
-    7. Sends concise status notification back to the originating thread.
+    2. Resolves target repository cleanly (channel mapping first, keywords second, ambiguity check).
+    3. Checks channel & per-repo allowlists (when enforce_allowlist=True).
+    4. Deduplicates by (channel, external_message_id).
+    5. Enforces per-sender hourly rate limiting.
+    6. Checks untrusted message text for prompt injection / destructive directives.
+    7. Honors Kill Switch if active (queues safely without invoking agents).
+    8. Inserts ticket and executes support_graph (up to approval gate or reply).
+    9. Sends concise status notification back to the originating thread.
     """
+    from backend.hardening import get_kill_switch_state
+    from project_init.config import (
+        check_project_channel_and_sender_permission,
+        get_project_config,
+        resolve_target_project_with_ambiguity,
+    )
+
     ensure_support_channel_columns()
     msg = _to_normalized(incoming)
     if not msg.text or not msg.text.strip():
@@ -299,6 +315,49 @@ def ingest_channel_message(
 
     if enforce_allowlist and not resolved_adapter.is_sender_allowed(msg):
         raise ChannelPermissionError(f"Sender '{msg.sender_id}' is not allowlisted for channel '{msg.channel}'.")
+
+    # Multi-repo routing + ambiguity check
+    explicit_proj = (
+        incoming.get("target_project")
+        if isinstance(incoming, dict)
+        else (msg.metadata or {}).get("explicit_target_project")
+    )
+    meta_dict = msg.metadata or {}
+    channel_ref = str(
+        meta_dict.get("channel_id")
+        or meta_dict.get("team_id")
+        or meta_dict.get("chat_id")
+        or msg.thread_id
+        or ""
+    )
+    proj_resolution = resolve_target_project_with_ambiguity(
+        channel=msg.channel,
+        channel_ref=channel_ref,
+        text=msg.text,
+        explicit_project=explicit_proj or (msg.target_project if explicit_proj is not None else None),
+        config_path=config_path,
+    )
+    target_project = proj_resolution.project_name
+    msg.target_project = target_project
+
+    # Per-repo allowed_channels and allowed_senders checks
+    try:
+        proj_cfg = get_project_config(target_project, config_path=config_path)
+    except KeyError:
+        proj_cfg = None
+
+    if proj_cfg is not None and not proj_resolution.ambiguous:
+        repo_perm_err = check_project_channel_and_sender_permission(
+            proj_cfg,
+            channel=msg.channel,
+            sender_id=msg.sender_id,
+            sender_email=msg.sender_email or "",
+            channel_ref=channel_ref,
+        )
+        if repo_perm_err and (enforce_allowlist or msg.channel in LIVE_EXTERNAL_CHANNELS):
+            raise ChannelPermissionError(repo_perm_err)
+        if repo_perm_err and "*" not in [s.lower() for s in (proj_cfg.allowed_senders or ["*"])]:
+            raise ChannelPermissionError(repo_perm_err)
 
     conn = None
     ticket_id = f"tick_{uuid.uuid4().hex[:12]}"
@@ -521,6 +580,59 @@ def ingest_channel_message(
                 json.dumps({"channel": msg.channel, "target_project": msg.target_project or "fixdesk", "message": scrubbed_text[:100]}),
             ),
         )
+
+        # Ambiguous project mapping across multiple repositories -> prompt sender & hold in needs_triage
+        if proj_resolution.ambiguous:
+            prompt_reply = proj_resolution.prompt_message or (
+                f"Ticket #{ticket_id} logged. Which project does this belong to? "
+                f"Candidates: {', '.join(proj_resolution.candidates)}. Reply with [project_name]."
+            )
+            cur.execute(
+                """
+                UPDATE support_tickets
+                SET status = 'needs_triage',
+                    classification = 'other',
+                    confidence = 0.400,
+                    classification_reason = %s,
+                    routed_agent = 'triage_queue',
+                    suspected_area = %s,
+                    reply_message = %s,
+                    updated_at = NOW()
+                WHERE id = %s;
+                """,
+                (prompt_reply, f"Ambiguous repository candidates: {', '.join(proj_resolution.candidates)}", prompt_reply, ticket_id),
+            )
+            cur.execute(
+                """
+                INSERT INTO audit_log (ticket_id, action, performed_by, details)
+                VALUES (%s, 'AMBIGUOUS_PROJECT_TRIAGE', 'router', %s);
+                """,
+                (ticket_id, json.dumps({"candidates": proj_resolution.candidates, "matched_by": proj_resolution.matched_by})),
+            )
+            cur.close()
+            amb_ticket = get_support_ticket(ticket_id) or created_ticket
+            if notify_on_channel and is_external:
+                _dispatch_channel_reply(amb_ticket, prompt_reply, adapter=resolved_adapter)
+            return amb_ticket
+
+        # Kill switch active -> hold ticket cleanly in queued without running AI or agents
+        ks = get_kill_switch_state()
+        if ks.get("enabled"):
+            paused_msg = f"Ticket #{ticket_id} queued safely. All agent actions are paused by Kill Switch ({ks.get('reason') or 'admin pause'})."
+            cur.execute(
+                "UPDATE support_tickets SET status = 'queued', reply_message = %s, updated_at = NOW() WHERE id = %s;",
+                (paused_msg, ticket_id),
+            )
+            cur.execute(
+                "INSERT INTO audit_log (ticket_id, action, performed_by, details) VALUES (%s, 'KILL_SWITCH_PAUSED', 'system', %s);",
+                (ticket_id, json.dumps(ks)),
+            )
+            cur.close()
+            paused_ticket = get_support_ticket(ticket_id) or created_ticket
+            if notify_on_channel and is_external:
+                _dispatch_channel_reply(paused_ticket, paused_msg, adapter=resolved_adapter)
+            return paused_ticket
+
         cur.close()
 
         # Notify originating channel immediately that ticket was created
@@ -625,22 +737,34 @@ def submit_support_message(
 # =============================================================================
 # 2. List Support Tickets
 # =============================================================================
-def list_support_tickets() -> List[Dict[str, Any]]:
-    """Returns all support tickets ordered by creation time descending."""
+def list_support_tickets(project: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Returns support tickets ordered by creation time descending, optionally isolated by target_project."""
     ensure_support_channel_columns()
     conn = None
     try:
         conn = get_db_connection(readonly=True)
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute("""
-            SELECT id, client_name, client_email, sender_id, channel, target_project,
-                   message, status, classification, confidence, classification_reason,
-                   routed_agent, suspected_area, linked_code, attachments, thread_followups,
-                   coding_agent_run, approval_token, thread_id, thread_url, is_flagged, flag_reason,
-                   created_at, updated_at
-            FROM support_tickets
-            ORDER BY created_at DESC;
-        """)
+        if project and project.strip():
+            cur.execute("""
+                SELECT id, client_name, client_email, sender_id, channel, target_project,
+                       message, status, classification, confidence, classification_reason,
+                       routed_agent, suspected_area, linked_code, attachments, thread_followups,
+                       coding_agent_run, deploy_status, approval_token, thread_id, thread_url, is_flagged, flag_reason,
+                       created_at, updated_at
+                FROM support_tickets
+                WHERE LOWER(target_project) = LOWER(%s)
+                ORDER BY created_at DESC;
+            """, (project.strip(),))
+        else:
+            cur.execute("""
+                SELECT id, client_name, client_email, sender_id, channel, target_project,
+                       message, status, classification, confidence, classification_reason,
+                       routed_agent, suspected_area, linked_code, attachments, thread_followups,
+                       coding_agent_run, deploy_status, approval_token, thread_id, thread_url, is_flagged, flag_reason,
+                       created_at, updated_at
+                FROM support_tickets
+                ORDER BY created_at DESC;
+            """)
         rows = [dict(r) for r in cur.fetchall()]
         cur.close()
         return rows
@@ -800,6 +924,9 @@ def run_ticket_verification(
     adapter: Optional[ChannelAdapter] = None,
 ) -> Dict[str, Any]:
     """Run Playwright (frontend) or API (backend) verification on a ticket and update state/replies."""
+    from backend.hardening import assert_agents_not_paused
+
+    assert_agents_not_paused()
     ticket = get_support_ticket(ticket_id)
     if not ticket:
         raise ValueError(f"Ticket '{ticket_id}' not found.")
@@ -832,6 +959,7 @@ def trigger_coding_agent_for_ticket(
     allow_protected_paths: bool = False,
     adapter_name: Optional[str] = None,
     operator_name: str = "human_operator",
+    operator_role: str = "admin",
     llm_runner: Any = None,
     github_client: Any = None,
     run_verification: bool = True,
@@ -841,8 +969,12 @@ def trigger_coding_agent_for_ticket(
     before_url: Optional[str] = None,
     after_url: Optional[str] = None,
     channel_adapter: Optional[ChannelAdapter] = None,
+    config_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run Phase 3 Coding Agent and Phase 4 Verification on an existing Support Desk ticket."""
+    from backend.hardening import assert_agents_not_paused
+
+    assert_agents_not_paused()
     ensure_support_channel_columns()
     ticket = get_support_ticket(ticket_id)
     if not ticket:
@@ -856,7 +988,11 @@ def trigger_coding_agent_for_ticket(
         cur = conn.cursor()
         cur.execute(
             "INSERT INTO audit_log (ticket_id, action, performed_by, details) VALUES (%s, 'CODING_AGENT_STARTED', %s, %s);",
-            (ticket_id, operator_name, json.dumps({"allow_protected_paths": bool(allow_protected_paths)})),
+            (
+                ticket_id,
+                operator_name,
+                json.dumps({"allow_protected_paths": bool(allow_protected_paths), "operator_role": operator_role}),
+            ),
         )
         cur.close()
     finally:
@@ -868,6 +1004,7 @@ def trigger_coding_agent_for_ticket(
     res = adapter.run_ticket(
         ticket,
         allow_protected_paths=allow_protected_paths,
+        config_path=config_path,
         llm_runner=llm_runner,
         github_client=github_client,
     ).to_dict()
@@ -880,6 +1017,7 @@ def trigger_coding_agent_for_ticket(
         verification_report = verify_ticket_fix(
             refreshed_pre,
             coding_run=res,
+            config_path=config_path,
             before_dir=before_dir,
             after_dir=after_dir,
             before_url=before_url,
@@ -908,17 +1046,35 @@ def trigger_coding_agent_for_ticket(
 def approve_support_ticket(
     ticket_id: str,
     operator_name: str = "human_operator",
+    operator_role: str = "admin",
     adapter: Optional[ChannelAdapter] = None,
     github_client: Any = None,
+    deploy_environment: str = "staging",
+    deploy_dry_run: Optional[bool] = None,
+    deploy_client_factory: Any = None,
+    config_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Approves a verified `fix_ready` ticket (logged-in Web UI operator only):
+    Approves a verified `fix_ready` ticket (logged-in reviewer/admin Web UI operator only):
+    - For Staging Deploy requests (`deploy_request` / `staging_deploy`): enforces strictly `staging`
+      (rejects production), triggers CI workflow_dispatch (or safe dry-run), updates `deploy_status`,
+      records audit_log, and posts status + manual rollback instructions in the channel thread.
     - For Coding Agent PR tickets: records approval in audit_log, comments acceptance on PR,
       keeps PR unmerged for human merge in GitHub (unless AUTO_MERGE_ON_APPROVAL is enabled AND all checks pass),
       and notifies the originating channel thread.
     - For Phase 2 data_issue tickets: resumes LangGraph apply_fix + notify nodes cleanly.
     """
+    from backend.deploy.staging import ProductionDeployForbiddenError, trigger_staging_deploy
+    from backend.hardening import assert_agents_not_paused
+
+    assert_agents_not_paused()
     ensure_support_channel_columns()
+
+    if (deploy_environment or "staging").strip().lower() != "staging":
+        raise ProductionDeployForbiddenError(
+            f"Refused: FixDesk has no production deployment path (received environment='{deploy_environment}')."
+        )
+
     ticket = get_support_ticket(ticket_id)
     if not ticket:
         raise ValueError(f"Ticket '{ticket_id}' not found.")
@@ -934,6 +1090,7 @@ def approve_support_ticket(
         raise ValueError("Ticket is missing an approval token. Cannot verify safety gate.")
 
     coding_run = _parse_json_field(ticket.get("coding_agent_run"), {})
+    proposed_fix = _parse_json_field(ticket.get("proposed_fix"), {})
     ver_rep = _parse_json_field(ticket.get("verification_report"), {})
     ver_line = str(ver_rep.get("one_line_summary") or "Tests & verification passed.")
 
@@ -951,6 +1108,7 @@ def approve_support_ticket(
             json.dumps({
                 "approval_token": approval_token,
                 "approved_by": operator_name,
+                "operator_role": operator_role,
                 "pr_number": coding_run.get("pr_number"),
                 "timestamp": datetime.now().isoformat(),
             }),
@@ -960,6 +1118,58 @@ def approve_support_ticket(
         if conn:
             conn.close()
 
+    # Phase 5 Staging-Only CI Workflow Dispatch Gate
+    if ticket.get("classification") == "deploy_request" or (
+        isinstance(proposed_fix, dict) and proposed_fix.get("fix_type") == "staging_deploy"
+    ):
+        deploy_res = trigger_staging_deploy(
+            ticket_id=ticket_id,
+            project_name=str(ticket.get("target_project") or "fixdesk"),
+            approved_by=operator_name,
+            approved_role=operator_role,
+            approval_token=approval_token,
+            environment=deploy_environment,
+            config_path=config_path,
+            dry_run_override=deploy_dry_run,
+            client_factory=deploy_client_factory,
+        )
+        reply_msg = (
+            f"Ticket #{ticket_id}: Staging deploy ({deploy_res.get('mode')}) triggered by "
+            f"{operator_name} ({operator_role}) for workflow {deploy_res.get('workflow')}@{deploy_res.get('ref')} "
+            f"[status: {deploy_res.get('status')}]. {deploy_res.get('rollback_instructions')}"
+        )
+        conn = get_db_connection(readonly=False)
+        try:
+            conn.autocommit = True
+            cur = conn.cursor()
+            cur.execute(
+                """
+                UPDATE support_tickets
+                SET status = 'approved',
+                    approved_by = %s,
+                    approved_at = NOW(),
+                    deploy_status = %s,
+                    reply_message = %s,
+                    updated_at = NOW()
+                WHERE id = %s;
+                """,
+                (operator_name, json.dumps(deploy_res, default=str), reply_msg, ticket_id),
+            )
+            cur.execute(
+                """
+                INSERT INTO audit_log (ticket_id, action, performed_by, details)
+                VALUES (%s, 'STAGING_DEPLOY_DISPATCHED', %s, %s);
+                """,
+                (ticket_id, operator_name, json.dumps(deploy_res, default=str)),
+            )
+            cur.close()
+        finally:
+            conn.close()
+
+        updated = get_support_ticket(ticket_id) or ticket
+        _dispatch_channel_reply(updated, reply_msg, adapter=adapter)
+        return updated
+
     # Phase 4 Code PR Approval Gate
     if isinstance(coding_run, dict) and coding_run.get("pr_number"):
         pr_num = int(coding_run["pr_number"])
@@ -967,11 +1177,11 @@ def approve_support_ticket(
         from backend.coding_agent.github_client import GitHubPrClient
         from project_init.config import get_project_config
 
-        cfg = get_project_config(str(ticket.get("target_project") or "fixdesk"))
-        gh = github_client or GitHubPrClient(practice_repo=cfg.github_repo)
+        cfg = get_project_config(str(ticket.get("target_project") or "fixdesk"), config_path=config_path)
+        gh = github_client or GitHubPrClient(practice_repo=cfg.github_repo, token_env=cfg.github_token_env)
         gh.post_pr_comment(
             pr_num,
-            f"Approved in FixDesk UI by `{operator_name}`. {ver_line} Ready for human merge.",
+            f"Approved in FixDesk UI by `{operator_name}` ({operator_role}). {ver_line} Ready for human merge.",
         )
 
         auto_merge_enabled = bool(
@@ -1080,6 +1290,7 @@ def reject_support_ticket(
     ticket_id: str,
     reason: str = "",
     operator_name: str = "human_operator",
+    operator_role: str = "admin",
     adapter: Optional[ChannelAdapter] = None,
 ) -> Dict[str, Any]:
     """
@@ -1123,7 +1334,12 @@ def reject_support_ticket(
         """, (
             ticket_id,
             operator_name,
-            json.dumps({"reason": rejection_note, "rejected_by": operator_name, "timestamp": datetime.now().isoformat()}),
+            json.dumps({
+                "reason": rejection_note,
+                "rejected_by": operator_name,
+                "operator_role": operator_role,
+                "timestamp": datetime.now().isoformat(),
+            }),
         ))
         cur.close()
     finally:
@@ -1134,3 +1350,47 @@ def reject_support_ticket(
     if updated:
         _dispatch_channel_reply(updated, reply, adapter=adapter)
     return updated
+
+
+def retry_dead_letter_entry(
+    dlq_id: str,
+    *,
+    operator_name: str = "admin",
+    operator_role: str = "admin",
+) -> Dict[str, Any]:
+    """Retry a failed Dead-Letter Queue item cleanly (Admin only)."""
+    from backend.hardening import list_dead_letters, update_dead_letter
+
+    entries = [row for row in list_dead_letters(limit=200) if row.get("id") == dlq_id]
+    if not entries:
+        raise ValueError(f"Dead-letter entry '{dlq_id}' not found.")
+    entry = entries[0]
+    payload = dict(entry.get("payload") or {})
+    channel = str(entry.get("channel") or "webhook")
+    payload.setdefault("channel", channel)
+    if entry.get("target_project"):
+        payload.setdefault("target_project", entry["target_project"])
+
+    try:
+        ticket = ingest_channel_message(payload, enforce_allowlist=False, notify_on_channel=False)
+        updated_dlq = update_dead_letter(dlq_id, status_val="resolved", increment_attempts=True)
+        conn = get_db_connection(readonly=False)
+        try:
+            conn.autocommit = True
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT INTO audit_log (ticket_id, action, performed_by, details) VALUES (%s, 'DLQ_RETRY_RESOLVED', %s, %s);",
+                (ticket.get("id") or "SYSTEM", operator_name, json.dumps({"dlq_id": dlq_id, "operator_role": operator_role})),
+            )
+            cur.close()
+        finally:
+            conn.close()
+        return {"dlq": updated_dlq, "ticket": ticket}
+    except Exception as exc:
+        updated_dlq = update_dead_letter(
+            dlq_id,
+            status_val="pending",
+            error_message=redact_secrets(str(exc)),
+            increment_attempts=True,
+        )
+        raise RuntimeError(f"DLQ retry failed: {redact_secrets(str(exc))}") from exc

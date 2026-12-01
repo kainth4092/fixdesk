@@ -91,14 +91,15 @@ def validate_practice_project(cfg: ProjectConfig) -> None:
             "(set `is_practice_repo: true` / `allowed_repo: true` in projects.yaml). "
             "The Coding Agent refuses to run against any other repository."
         )
-    expected_allowed = (
+    raw_allowed = (
         os.environ.get("GITHUB_ALLOWED_REPO", "").strip()
         or os.environ.get("GITHUB_PRACTICE_REPO", "").strip()
-    ).lower()
-    if expected_allowed and cfg.github_repo and cfg.github_repo.strip().lower() != expected_allowed:
+    )
+    allowed_repos = {item.strip().lower() for item in raw_allowed.split(",") if item.strip()}
+    if allowed_repos and cfg.github_repo and cfg.github_repo.strip().lower() not in allowed_repos:
         raise PracticeRepoRequiredError(
-            f"Refused: project '{cfg.name}' github_repo '{cfg.github_repo}' does not match "
-            f"configured allowed repo '{expected_allowed}'."
+            f"Refused: project '{cfg.name}' github_repo '{cfg.github_repo}' is not in "
+            f"configured allowed repo(s) '{', '.join(sorted(allowed_repos))}'."
         )
 
 

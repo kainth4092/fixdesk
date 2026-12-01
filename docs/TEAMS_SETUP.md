@@ -1,37 +1,72 @@
-# Microsoft Teams Integration Requirements (`TEAMS_SETUP.md`)
+# Microsoft Teams Integration Guide (`docs/TEAMS_SETUP.md`)
 
-Microsoft Teams is intentionally implemented as a **stub (`TeamsAdapterStub`)** in [teams.py](backend/support/channels/teams.py) because Microsoft Bot Framework does **not** support outbound-only Socket Mode or simple long polling from a local laptop without cloud registration.
+FixDesk implements the Microsoft Teams adapter in [`backend/support/channels/teams.py`](../backend/support/channels/teams.py) following Microsoft's current **Microsoft 365 Agents SDK** architecture.
 
-If your organization wants live Microsoft Teams support later, a Microsoft 365 / Azure tenant administrator must provision the following components:
+> **Important SDK Update:** The legacy Microsoft Bot Framework SDK (`botbuilder-*`) is **archived** and servicing ended on **December 31, 2025**. Microsoft's recommended replacement is the **Microsoft 365 Agents SDK** (`microsoft-agents-hosting-core==1.9.0`, `microsoft-agents-activity==1.10.0`, `microsoft-agents-authentication-msal==1.9.0`).
 
----
-
-## 1. Azure Bot Registration
-1. Open the **Azure Portal** -> **Create a resource** -> **Azure Bot** (menu labels may vary slightly across Azure updates).
-2. Choose **Multi-tenant** or **Single-tenant** bot type (Microsoft has increasingly restricted new multi-tenant bots in favor of Single-tenant or User-Assigned Managed Identity).
-3. Copy the generated **Microsoft App ID** and create a **Client Secret** under *Manage -> Certificates & secrets* (or Microsoft Entra ID App Registrations).
+By default, Teams stays **disabled** (`not_configured`, webhook returns `503 Service Unavailable`) unless Teams environment variables exist in `.env`.
 
 ---
 
-## 2. Public HTTPS Messaging Endpoint
-Unlike Slack (Socket Mode), which opens an outbound connection directly from your machine, Teams **pushes** HTTP `POST` webhook activities to your server:
-1. Expose the FastAPI backend over a **public HTTPS endpoint** with a valid TLS certificate (e.g., via Cloud Run, AWS ALB, Azure App Service, or a reverse tunnel during development).
-2. Set the Bot's **Messaging endpoint** in Azure Bot -> *Configuration* to:
-   ```text
-   https://<your-public-domain>/api/teams/messages
-   ```
-3. Verify inbound JWT Bearer tokens signed by `https://login.botframework.com` / `https://login.microsoftonline.com` before parsing payloads.
+## What Needs Company IT / M365 Admin Approval
+
+A developer cannot unilaterally activate a Teams bot inside a company Microsoft 365 tenant. Ask your M365 / Azure Administrator for:
+
+1. **Microsoft Entra ID App Registration + Azure Bot Resource**:
+   - Single-tenant (recommended) or User-Assigned Managed Identity Azure Bot in Azure Portal.
+   - Generate an **Application (Client) ID** and a **Client Secret** (plus the **Directory / Tenant ID**).
+2. **Microsoft Teams Channel & Graph/Bot Connector Permissions**:
+   - Enable the **Microsoft Teams** channel inside the Azure Bot resource.
+   - Admin approval for custom app sideloading or organization catalog upload in **Microsoft Teams Admin Center** (*Teams apps -> Manage apps*).
+3. **Public HTTPS Messaging Endpoint**:
+   - Unlike Slack Socket Mode or Telegram long polling, Microsoft Teams pushes HTTP `POST` Activity JSON requests to your server.
+   - Set the Azure Bot **Messaging endpoint** to:
+     ```text
+     https://<your-public-domain>/api/teams/messages
+     ```
+     *(On a laptop, you need an authenticated HTTPS tunnel; in production/staging, place behind Caddy TLS / ALB / Cloud Run).*
 
 ---
 
-## 3. Teams App Manifest & Tenant Permissions
-1. Enable the **Microsoft Teams** channel inside Azure Bot -> *Channels*.
-2. Package a Teams App Manifest (`manifest.json`) listing the Bot ID and required scopes (`personal`, `team`, `groupChat`).
-3. Have a Teams Admin upload/approve the custom app in the **Microsoft Teams Admin Center** (*Teams apps -> Manage apps*).
-4. Record the Bot Framework **App ID**, **App Password / Secret**, and **Allowed Tenant / Team / Channel IDs** securely in `.env` (never in git).
+## What to Ask IT For (Checklist)
+
+Send this short checklist to IT:
+- [ ] **Client / App ID** (`TEAMS_APP_ID` or `CONNECTIONS__SERVICE_CONNECTION__SETTINGS__CLIENTID`)
+- [ ] **Client Secret** (`TEAMS_APP_SECRET` or `CONNECTIONS__SERVICE_CONNECTION__SETTINGS__CLIENTSECRET`)
+- [ ] **Tenant ID** (`TEAMS_TENANT_ID` or `CONNECTIONS__SERVICE_CONNECTION__SETTINGS__TENANTID`)
+- [ ] **Allowed Team / Channel IDs** and approved user list (`TEAMS_ALLOWED_TENANTS`, `TEAMS_ALLOWED_TEAMS`, `TEAMS_ALLOWED_CHANNELS`, `TEAMS_ALLOWED_USERS`)
+- [ ] Approval to upload the custom Teams App Manifest pointing to `https://<your-domain>/api/teams/messages`
 
 ---
 
-## 4. Security Notes
-- Never bypass JWT signature verification on an inbound Teams endpoint.
-- Keep the Support Desk **Human-in-the-Loop approval gate** exclusively in the authenticated Web UI — do not wire Teams Adaptive Card action callbacks to approve production SQL or code changes without separate RBAC verification.
+## Environment Variables (`.env`)
+
+Either standard FixDesk keys or Microsoft 365 Agents SDK connection keys are supported:
+
+```env
+TEAMS_APP_ID=
+TEAMS_APP_SECRET=
+TEAMS_TENANT_ID=
+TEAMS_ALLOWED_TENANTS=
+TEAMS_ALLOWED_TEAMS=
+TEAMS_ALLOWED_CHANNELS=
+TEAMS_ALLOWED_USERS=
+# Optional alternative: Teams Outgoing Webhook HMAC secret (Base64)
+TEAMS_WEBHOOK_HMAC_SECRET=
+```
+
+---
+
+## Security & Verification Behavior
+
+- **Inbound JWT Validation**: `POST /api/teams/messages` verifies RS256 signatures against Microsoft OpenID/JWKS (`https://login.botframework.com` / `https://login.microsoftonline.com`), enforces `aud == app_id`, `exp`, trusted `iss`, and `tid` against `TEAMS_ALLOWED_TENANTS`, and blocks webhook replay attacks via Activity ID + timestamp freshness (`300s`).
+- **Outgoing Webhook HMAC (Alternative Lightweight Mode)**: When `TEAMS_WEBHOOK_HMAC_SECRET` is configured, verifies `Authorization: HMAC <base64_sha256>` in constant time.
+- **No Channel Approval**: Like Telegram, Slack, and Email, Teams messages **cannot** approve PRs, trigger staging deployments, or execute SQL fixes. All approvals remain strictly inside the authenticated FixDesk Web UI.
+
+---
+
+## What Could Not Be Tested Live (Offline Verification Scope)
+
+Without an active Microsoft 365 tenant, Azure Bot registration, and IT-approved Teams App upload:
+- Live Microsoft Teams client -> Azure Bot Connector -> `/api/teams/messages` round-trip delivery and real Microsoft Entra OAuth2 token issuance could **not** be executed.
+- All JWT RS256 signature verification, wrong-audience/wrong-tenant/expired-token rejection, HMAC validation, allowlist checks, replay protection, `<at>` mention stripping, and outbound `serviceUrl` Activity POSTs are verified offline in [`tests/test_phase5_prod.py`](../tests/test_phase5_prod.py) with signed test keys and `httpx.MockTransport`.

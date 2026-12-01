@@ -154,7 +154,12 @@ def chunk_sections(sections: List[Dict[str, str]], filename: str, max_chunk_char
         
     return chunks
 
-SYSTEM_DOCS_IGNORED = {"channels_setup.md", "teams_setup.md"}
+SYSTEM_DOCS_IGNORED = {
+    "channels_setup.md",
+    "teams_setup.md",
+    "deploy_gcp.md",
+    "deploy_aws.md",
+}
 
 
 def is_user_policy_doc(filename: str) -> bool:

@@ -14,11 +14,16 @@ export default function SupportDeskView({
   onUpdatePendingCount = () => {},
   externalTicketId = null,
   onClearExternalTicket = () => {},
-  authState = { authenticated: false, username: null },
+  authState = { authenticated: false, username: null, role: null },
+  opsStatus = null,
+  onRefreshOps = () => {},
   onOpenLogin = () => {},
 }) {
   const [tickets, setTickets] = useState([]);
   const [channels, setChannels] = useState([]);
+  const [dlqItems, setDlqItems] = useState([]);
+  const [isTogglingKillSwitch, setIsTogglingKillSwitch] = useState(false);
+  const [selectedProjectFilter, setSelectedProjectFilter] = useState("all");
   const [isLoadingChannels, setIsLoadingChannels] = useState(false);
   const [channelsError, setChannelsError] = useState(null);
   const [togglingChannelId, setTogglingChannelId] = useState(null);
@@ -54,6 +59,18 @@ export default function SupportDeskView({
   const [customMessage, setCustomMessage] = useState("");
 
   const knownIdsRef = useRef(new Set());
+
+  const fetchDlq = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/ops/dlq`);
+      if (res.ok) {
+        const data = await res.json();
+        setDlqItems(data.items || []);
+      }
+    } catch {
+      // optional hardening endpoint
+    }
+  };
 
   const fetchChannels = async () => {
     setIsLoadingChannels(true);
@@ -150,9 +167,22 @@ export default function SupportDeskView({
       }
     })();
 
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/ops/dlq`);
+        if (!cancelled && res.ok) {
+          const data = await res.json();
+          setDlqItems(data.items || []);
+        }
+      } catch {
+        // ignore
+      }
+    })();
+
     const timer = setInterval(() => {
       fetchTickets(true);
       fetchChannels();
+      fetchDlq();
     }, 8000);
     return () => {
       cancelled = true;
@@ -203,16 +233,94 @@ export default function SupportDeskView({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled }),
       });
-      if (res.status === 401 || res.status === 403) {
+      if (res.status === 401) {
         onOpenLogin();
         return;
       }
-      if (res.ok) {
-        const data = await res.json();
-        setChannels(data.channels || []);
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        setNotificationBanner({
+          type: "error",
+          text: errJson?.detail || `Channel toggle blocked (HTTP ${res.status}).`,
+        });
+        return;
       }
+      const data = await res.json();
+      setChannels(data.channels || []);
     } finally {
       setTogglingChannelId(null);
+    }
+  };
+
+  const handleToggleKillSwitch = async () => {
+    if (!authState?.authenticated) {
+      onOpenLogin();
+      return;
+    }
+    const currentlyEnabled = Boolean(opsStatus?.kill_switch?.enabled);
+    setIsTogglingKillSwitch(true);
+    try {
+      const res = await authFetch(`${API_BASE}/ops/kill-switch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: !currentlyEnabled,
+          reason: !currentlyEnabled
+            ? `Paused via Support Desk by ${authState.username || "admin"}`
+            : "Resumed via Support Desk",
+        }),
+      });
+      if (res.status === 401) {
+        onOpenLogin();
+        return;
+      }
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        throw new Error(errJson?.detail || `HTTP ${res.status}`);
+      }
+      onRefreshOps();
+      setNotificationBanner({
+        type: "success",
+        text: !currentlyEnabled
+          ? "Kill Switch enabled: all agent & deploy runs paused."
+          : "Kill Switch disabled: agent runs resumed.",
+      });
+    } catch (err) {
+      setNotificationBanner({
+        type: "error",
+        text: `Kill Switch failed: ${err.message}`,
+      });
+    } finally {
+      setIsTogglingKillSwitch(false);
+    }
+  };
+
+  const handleDlqAction = async (dlqId, action) => {
+    if (!authState?.authenticated) {
+      onOpenLogin();
+      return;
+    }
+    try {
+      const res = await authFetch(`${API_BASE}/ops/dlq/${encodeURIComponent(dlqId)}/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      if (res.status === 401) {
+        onOpenLogin();
+        return;
+      }
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        throw new Error(errJson?.detail || `HTTP ${res.status}`);
+      }
+      await fetchDlq();
+      await fetchTickets(true);
+      onRefreshOps();
+    } catch (err) {
+      setNotificationBanner({
+        type: "error",
+        text: `DLQ ${action} failed: ${err.message}`,
+      });
     }
   };
 
@@ -265,9 +373,13 @@ export default function SupportDeskView({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
       });
-      if (res.status === 401 || res.status === 403) {
+      if (res.status === 401) {
         onOpenLogin();
         throw new Error("Operator sign-in required for approval.");
+      }
+      if (res.status === 403) {
+        const errJson = await res.json().catch(() => null);
+        throw new Error(errJson?.detail || "Permission denied for your role.");
       }
       if (!res.ok) {
         const errJson = await res.json().catch(() => null);
@@ -312,9 +424,13 @@ export default function SupportDeskView({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reason: cleanReason }),
       });
-      if (res.status === 401 || res.status === 403) {
+      if (res.status === 401) {
         onOpenLogin();
         throw new Error("Operator sign-in required for rejection.");
+      }
+      if (res.status === 403) {
+        const errJson = await res.json().catch(() => null);
+        throw new Error(errJson?.detail || "Permission denied for your role.");
       }
       if (!res.ok) {
         const errJson = await res.json().catch(() => null);
@@ -442,14 +558,25 @@ export default function SupportDeskView({
     }
   };
 
-  const pendingCount = tickets.filter(
+  const projectNames = Array.from(
+    new Set(tickets.map((t) => t.target_project).filter(Boolean))
+  ).sort();
+  const visibleTickets =
+    selectedProjectFilter === "all"
+      ? tickets
+      : tickets.filter((t) => t.target_project === selectedProjectFilter);
+
+  const pendingCount = visibleTickets.filter(
     (t) => t.status === "fix_ready" && !t.is_flagged
   ).length;
-  const appliedCount = tickets.filter(
+  const appliedCount = visibleTickets.filter(
     (t) => t.status === "done" || t.status === "approved" || t.status === "merged"
   ).length;
   const fixRate =
-    tickets.length > 0 ? `${Math.round((appliedCount / tickets.length) * 100)}%` : "—";
+    visibleTickets.length > 0 ? `${Math.round((appliedCount / visibleTickets.length) * 100)}%` : "—";
+  const isAdmin = String(authState?.role || "").toLowerCase() === "admin";
+  const killSwitchEnabled = Boolean(opsStatus?.kill_switch?.enabled);
+  const aiBudget = opsStatus?.ai_budget || null;
 
   return (
     <div className="w-full max-w-6xl mx-auto space-y-4 pb-16">
@@ -465,21 +592,76 @@ export default function SupportDeskView({
             </h1>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              fetchTickets();
-              fetchChannels();
-            }}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xs border border-grid bg-paper text-ink hover:border-ink font-mono text-xs font-semibold cursor-pointer"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${isLoadingTickets ? "animate-spin" : ""}`}
-              strokeWidth={1.6}
-            />
-            <span>Refresh</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {projectNames.length > 1 && (
+              <label className="inline-flex items-center gap-1.5 font-mono text-[11px] text-muted">
+                <span>Repo:</span>
+                <select
+                  aria-label="Filter tickets by project"
+                  value={selectedProjectFilter}
+                  onChange={(e) => setSelectedProjectFilter(e.target.value)}
+                  className="px-2 py-1 rounded-xs border border-grid bg-paper text-ink font-mono text-[11px]"
+                >
+                  <option value="all">All Repos</option>
+                  {projectNames.map((pName) => (
+                    <option key={pName} value={pName}>
+                      {pName}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            <button
+              type="button"
+              data-testid="kill-switch-toggle"
+              disabled={isTogglingKillSwitch || (authState?.authenticated && !isAdmin)}
+              onClick={handleToggleKillSwitch}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xs border font-mono text-xs font-bold cursor-pointer disabled:opacity-45 ${
+                killSwitchEnabled
+                  ? "border-seal bg-seal text-seal-on"
+                  : "border-grid bg-paper text-ink hover:border-seal"
+              }`}
+              title={
+                authState?.authenticated && !isAdmin
+                  ? "Admin role required to toggle Kill Switch"
+                  : "Pause or resume all automated agent and deploy runs"
+              }
+            >
+              <span>{killSwitchEnabled ? "Kill Switch: PAUSED" : "Kill Switch: ARMED"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                fetchTickets();
+                fetchChannels();
+                fetchDlq();
+                onRefreshOps();
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xs border border-grid bg-paper text-ink hover:border-ink font-mono text-xs font-semibold cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${isLoadingTickets ? "animate-spin" : ""}`}
+                strokeWidth={1.6}
+              />
+              <span>Refresh</span>
+            </button>
+          </div>
         </div>
+
+        {aiBudget && (
+          <div className="px-2.5 py-1.5 rounded-xs border border-grid bg-paper flex flex-wrap items-center justify-between gap-2 font-mono text-[10.5px] text-muted">
+            <span>
+              Daily AI Budget: <strong className="text-ink">{aiBudget.requests_used}/{aiBudget.request_limit} reqs</strong> ·{" "}
+              <strong className="text-ink">{aiBudget.tokens_used}/{aiBudget.token_limit} tokens</strong> ·{" "}
+              <strong className="text-ink">${Number(aiBudget.estimated_cost_usd || 0).toFixed(4)}/${Number(aiBudget.cost_limit_usd || 5).toFixed(2)} USD</strong>
+            </span>
+            <span className="uppercase font-bold text-ink">
+              Alert: {aiBudget.alert_level || "ok"}
+            </span>
+          </div>
+        )}
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           <div className="p-2.5 rounded-xs border border-grid bg-paper">
@@ -552,7 +734,7 @@ export default function SupportDeskView({
 
       {/* Flight Strip Board */}
       <StripBoard
-        tickets={tickets}
+        tickets={visibleTickets}
         selectedTicketId={selectedTicketId}
         newTicketIds={newTicketIds}
         filterCategory={filterCategory}
@@ -572,7 +754,59 @@ export default function SupportDeskView({
         onRetry={fetchChannels}
         togglingChannelId={togglingChannelId}
         onToggleChannel={handleToggleChannel}
+        canManageChannels={!authState?.authenticated || isAdmin}
       />
+
+      {/* Dead-Letter Queue (DLQ) Panel */}
+      {dlqItems.length > 0 && (
+        <section
+          aria-label="Dead-letter queue"
+          data-testid="dlq-section"
+          className="border border-grid rounded-xs bg-raised p-3.5 space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-grid">
+            <span className="font-mono text-xs font-bold uppercase tracking-wider text-seal-ink">
+              Dead-Letter Queue ({dlqItems.length})
+            </span>
+            <span className="font-mono text-[10.5px] text-muted">
+              Failed channel messages (Admin retry / dismiss)
+            </span>
+          </div>
+          <div className="space-y-2">
+            {dlqItems.slice(0, 10).map((item) => (
+              <div
+                key={item.id}
+                className="p-2.5 rounded-xs border border-grid bg-paper flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="font-bold text-ink">
+                    {item.id} · {item.channel} · [{item.status}] (attempts: {item.attempts})
+                  </div>
+                  <div className="text-seal-ink break-words">{item.error_message}</div>
+                </div>
+                {item.status === "pending" && isAdmin && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleDlqAction(item.id, "retry")}
+                      className="px-2.5 py-1 rounded-xs border border-ink bg-ink text-paper text-[10px] font-bold uppercase cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDlqAction(item.id, "dismiss")}
+                      className="px-2 py-1 rounded-xs border border-grid bg-raised text-ink text-[10px] cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Ticket Detail Sheet */}
       <TicketDetail

@@ -138,17 +138,44 @@ class IsolatedWorkspace:
 
 
 def create_isolated_workspace(
-    source_repo: Path,
-    ticket_id: str,
-    summary: str,
+    source_repo: Optional[Path] = None,
+    ticket_id: str = "ticket",
+    summary: str = "bugfix",
     base_branch: str = "main",
     prefer_clone: bool = False,
     github_token: str = "",
+    clone_url: str = "",
 ) -> IsolatedWorkspace:
     """
-    Create an isolated temporary git worktree (or shallow local clone) on `fix/<ticket_id>-<slug>`.
-    Guarantees zero edits ever touch `source_repo` or `main`.
+    Create an isolated temporary git worktree (or shallow clone from local_path / clone_url)
+    on `fix/<ticket_id>-<slug>`. Guarantees zero edits ever touch `source_repo` or `main`.
     """
+    has_local = bool(source_repo and Path(source_repo).exists() and (Path(source_repo) / ".git").exists())
+    if not has_local and clone_url:
+        temp_root = Path(tempfile.mkdtemp(prefix=f"fixdesk_{ticket_id}_")).resolve()
+        branch_name = build_fix_branch_name(ticket_id, summary)
+        cmd = ["git"]
+        tok = (github_token or "").strip()
+        if tok and clone_url.startswith("https://github.com/"):
+            basic = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+            cmd.extend(["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"])
+        cmd.extend(["clone", "--depth", "1", "--branch", base_branch, clone_url, str(temp_root)])
+        clone_res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if clone_res.returncode != 0:
+            shutil.rmtree(temp_root, ignore_errors=True)
+            raise RuntimeError(f"Could not clone repository: {redact_secrets(clone_res.stderr)}")
+        co_res = _run_git(temp_root, ["checkout", "-b", branch_name])
+        if co_res.returncode != 0:
+            shutil.rmtree(temp_root, ignore_errors=True)
+            raise RuntimeError(f"Could not create branch '{branch_name}': {redact_secrets(co_res.stderr)}")
+        return IsolatedWorkspace(
+            source_repo=temp_root,
+            workspace_dir=temp_root,
+            branch_name=branch_name,
+            base_branch=base_branch,
+            mode="clone",
+        )
+
     repo_root = Path(source_repo).resolve()
     ensure_clean_checkout(repo_root)
 

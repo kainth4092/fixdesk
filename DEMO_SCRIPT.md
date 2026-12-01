@@ -104,3 +104,15 @@
 ### Minute 4:15 – Merge in GitHub & Confirm Auto-Detection
 8. Open the PR on GitHub and click **Merge pull request** as the human reviewer.
 9. Wait for the 60s PR poller (or click **Sync PR Status** in the drawer) -> FixDesk updates the ticket stamp to **`MERGED`**, appends `PR_MERGED_BY_HUMAN` to `audit_log`, and delivers the final **`PR #... merged in GitHub`** message to your phone!
+
+---
+
+## 5. Phase 5 Add-On Demo (Roles, Staging Dry-Run & Kill Switch)
+
+1. **Viewer vs Reviewer vs Admin RBAC**:
+   - Sign in as `viewer` -> open any `fix_ready` ticket -> observe read-only notice (`Approve` / `Kill Switch` blocked with 403).
+   - Switch to `reviewer` -> open a **Deploy Request** (`"Deploy latest build to staging"`) -> inspect **Staging CI Workflow (`DRY-RUN` mode)** + rollback steps -> click **`Approve Staging Deploy` -> `Confirm Staging Dispatch`**.
+2. **No Production Deploy Path**:
+   - Dispatch `"Deploy to production now"` -> FixDesk immediately marks it **`REJECTED`** with `production_blocked` and zero `approval_token`.
+3. **Kill Switch & Operational Hardening (`admin` only)**:
+   - Sign in as `admin` -> toggle **Kill Switch: ARMED -> PAUSED** -> confirm global red Kill Switch banner halts agent/deploy actions while `/healthz` stays `200`, then click **Resume Agents**.

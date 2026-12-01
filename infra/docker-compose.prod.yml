@@ -20,6 +20,12 @@ services:
       - ${HOME}/.config/gcloud:/home/appuser/.config/gcloud:ro
       - ../data:/app/data
       - ../docs:/app/docs
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/healthz"]
+      interval: 20s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     networks:
       - fixdesk_network
 
@@ -32,10 +38,17 @@ services:
     container_name: fixdesk_frontend
     restart: unless-stopped
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     environment:
       - BACKEND_URL=http://backend:8000
       - NEXT_PUBLIC_API_URL=/backend
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     networks:
       - fixdesk_network
 
@@ -44,8 +57,10 @@ services:
     container_name: fixdesk_caddy
     restart: unless-stopped
     depends_on:
-      - frontend
-      - backend
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
     ports:
       - "80:80"
       - "443:443"
@@ -53,6 +68,12 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/backend/healthz"]
+      interval: 20s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     networks:
       - fixdesk_network
 

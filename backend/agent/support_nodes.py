@@ -241,7 +241,13 @@ def _classify_with_llm(message: str, llm_client: Any = None) -> Optional[Tuple[s
             "Set confidence between 0.0 and 1.0 (below 0.65 if vague/uncertain) and provide a brief 1-sentence reason.\n\n"
             f"<untrusted_message>\n{message[:2500]}\n</untrusted_message>"
         )
-        result = structured.invoke(prompt)
+        from backend.hardening import retry_with_backoff
+
+        result = retry_with_backoff(
+            lambda: structured.invoke(prompt),
+            max_attempts=3,
+            base_delay=0.3,
+        )
         return validate_classification_payload(
             result.model_dump() if isinstance(result, BaseModel) else result
         )
@@ -455,30 +461,139 @@ def backend_api_agent_node(state: SupportState) -> Dict[str, Any]:
 
 
 def deploy_agent_node(state: SupportState) -> Dict[str, Any]:
-    """Placeholder agent for deploy/release requests; only records the request cleanly."""
+    """
+    Phase 5 Deploy Agent for staging-only CI workflow dispatch:
+    - Strictly rejects production deploy requests (no production path exists).
+    - When repository allows `staging`, prepares a staging `workflow_dispatch` proposal
+      with `approval_token` and transitions to `fix_ready` (paused for Web UI reviewer/admin approval).
+    """
+    from backend.deploy.staging import build_manual_rollback_instructions, is_dry_run_enabled
+    from project_init.config import get_project_config
+
     trace = list(state.get("trace", []))
     linked_code, suspected_area = _attach_code_context(state, agent_role="deploy_agent")
+    raw_msg = (state.get("message") or "").lower()
+    target_project = str(state.get("target_project") or "fixdesk").strip()
+
+    try:
+        cfg = get_project_config(target_project)
+        allowed_env = cfg.allowed_deploy_env
+        workflow_file = cfg.deploy_workflow
+        default_branch = cfg.default_branch
+        github_repo = cfg.github_repo
+    except Exception:
+        allowed_env = "staging"
+        workflow_file = "deploy-staging.yml"
+        default_branch = "main"
+        github_repo = ""
+
+    asks_for_prod = bool(re.search(r"\b(?:prod|production|live)\b", raw_msg)) and "staging" not in raw_msg
+    if asks_for_prod:
+        proposed_fix = {
+            "fix_type": "production_blocked",
+            "environment": "production",
+            "allowed": False,
+            "description": "Blocked: FixDesk strictly forbids production deployments (only 'staging' workflow_dispatch is allowed).",
+        }
+        investigation = {
+            "agent": "deploy_agent",
+            "allowed_tools": SPECIALIST_TOOL_ALLOWLIST["deploy_agent"],
+            "root_cause": "Requested production deploy; rejected by policy (no production deploy path exists).",
+            "linked_files": [c["citation"] for c in linked_code],
+            "recommendation": "Target `staging` instead; production releases must be promoted manually outside FixDesk.",
+        }
+        trace.append({
+            "step": "investigate",
+            "agent": "deploy_agent",
+            "timestamp": datetime.now().isoformat(),
+            "findings": investigation,
+            "summary": "Blocked production deploy request cleanly (no production path exists).",
+        })
+        updated_state = {
+            **state,
+            "routed_agent": "deploy_agent",
+            "linked_code": linked_code,
+            "suspected_area": "Production deployment forbidden by policy; no changes executed.",
+            "investigation": investigation,
+            "proposed_fix": proposed_fix,
+            "approval_token": None,
+            "status": "rejected",
+            "trace": trace,
+        }
+        persist_ticket_update(updated_state)
+        return updated_state
+
+    if allowed_env != "staging":
+        investigation = {
+            "agent": "deploy_agent",
+            "allowed_tools": SPECIALIST_TOOL_ALLOWLIST["deploy_agent"],
+            "root_cause": f"Deployment disabled for '{target_project}' (allowed_deploy_env='{allowed_env}').",
+            "linked_files": [c["citation"] for c in linked_code],
+            "recommendation": "Enable allowed_deploy_env: staging in projects.yaml if staging CI dispatch is desired.",
+        }
+        trace.append({
+            "step": "investigate",
+            "agent": "deploy_agent",
+            "timestamp": datetime.now().isoformat(),
+            "findings": investigation,
+            "summary": "Deploy request queued (staging deploy disabled for repository).",
+        })
+        updated_state = {
+            **state,
+            "routed_agent": "deploy_agent",
+            "linked_code": linked_code,
+            "suspected_area": suspected_area if linked_code else "Staging deploy disabled for repo.",
+            "investigation": investigation,
+            "status": "queued",
+            "trace": trace,
+        }
+        persist_ticket_update(updated_state)
+        return updated_state
+
+    dry_run = is_dry_run_enabled()
+    rollback_note = build_manual_rollback_instructions(github_repo, workflow_file, default_branch)
+    approval_token = f"appr_{uuid.uuid4().hex[:16]}"
+    proposed_fix = {
+        "fix_type": "staging_deploy",
+        "environment": "staging",
+        "project": target_project,
+        "github_repo": github_repo,
+        "workflow": workflow_file,
+        "ref": default_branch,
+        "dry_run": dry_run,
+        "rollback_instructions": rollback_note,
+        "description": (
+            f"Staging CI workflow_dispatch (`{workflow_file}` on branch `{default_branch}`, "
+            f"environment=`staging`, dry_run={dry_run}). Requires Web UI reviewer/admin approval."
+        ),
+    }
     investigation = {
         "agent": "deploy_agent",
         "allowed_tools": SPECIALIST_TOOL_ALLOWLIST["deploy_agent"],
-        "root_cause": "Deployment/release workflow request logged (automated deployments are disabled in Phase 2).",
+        "root_cause": "Staging deployment request staged for human reviewer/admin approval.",
         "linked_files": [c["citation"] for c in linked_code],
-        "recommendation": "Review release readiness and run approved EC2/Docker deploy procedure manually.",
+        "target_environment": "staging",
+        "workflow": workflow_file,
+        "dry_run": dry_run,
+        "recommendation": "Approve in FixDesk Web UI (reviewer/admin role) to trigger staging CI workflow_dispatch.",
     }
     trace.append({
         "step": "investigate",
         "agent": "deploy_agent",
         "timestamp": datetime.now().isoformat(),
         "findings": investigation,
-        "summary": "Deploy Agent recorded release request without executing any infrastructure actions.",
+        "summary": f"Prepared staging workflow_dispatch plan ({workflow_file}, dry_run={dry_run}); awaiting UI reviewer approval.",
     })
     updated_state = {
         **state,
         "routed_agent": "deploy_agent",
         "linked_code": linked_code,
-        "suspected_area": suspected_area if linked_code else "Deployment request logged; no changes executed.",
+        "suspected_area": suspected_area if linked_code else f"Staging CI workflow '{workflow_file}' ready for approval.",
         "investigation": investigation,
-        "status": "queued",
+        "proposed_fix": proposed_fix,
+        "approval_token": approval_token,
+        "approval_status": "pending",
+        "status": "fix_ready",
         "trace": trace,
     }
     persist_ticket_update(updated_state)
@@ -842,12 +957,30 @@ def notify_node(state: SupportState) -> Dict[str, Any]:
             f"Routed to {routed_agent}. Next state: needs_triage for human review in Support Desk."
         )
     elif classification == "deploy_request":
-        next_status = "queued"
-        reply_message = (
-            f"Ticket {ticket_id} logged as deploy_request ({confidence_pct}% confidence). "
-            f"Routed to {routed_agent}. Relevant files: {files_line}. "
-            "Next state: queued (deployment request recorded; automated rollout is disabled)."
-        )
+        cur_status = state.get("status")
+        proposed_fix = state.get("proposed_fix") or {}
+        if cur_status == "rejected":
+            next_status = "rejected"
+            reply_message = (
+                f"Ticket {ticket_id} rejected: FixDesk has no production deployment path. "
+                "Only staging workflow_dispatch is permitted after Web UI approval."
+            )
+        elif cur_status == "fix_ready" and proposed_fix.get("fix_type") == "staging_deploy":
+            next_status = "fix_ready"
+            wf = proposed_fix.get("workflow", "deploy-staging.yml")
+            dry_note = "DRY-RUN mode ON" if proposed_fix.get("dry_run", True) else "LIVE staging CI dispatch"
+            reply_message = (
+                f"Ticket {ticket_id} logged as deploy_request ({confidence_pct}% confidence) -> {routed_agent}. "
+                f"Staging plan prepared ({wf}, {dry_note}). Relevant files: {files_line}. "
+                "Next state: fix_ready — waiting for reviewer/admin approval in Support Desk UI."
+            )
+        else:
+            next_status = "queued"
+            reply_message = (
+                f"Ticket {ticket_id} logged as deploy_request ({confidence_pct}% confidence). "
+                f"Routed to {routed_agent}. Relevant files: {files_line}. "
+                "Next state: queued (staging deploy disabled for repository)."
+            )
     elif classification in ("frontend_bug", "backend_bug", "api_issue"):
         next_status = "investigating"
         reply_message = (

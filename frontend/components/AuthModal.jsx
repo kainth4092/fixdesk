@@ -48,6 +48,7 @@ export default function AuthModal({
       onAuthenticated({
         authenticated: true,
         username: data.username || username.trim(),
+        role: data.role || "admin",
         csrfToken: data.csrf_token || "",
         configured: true,
       });
@@ -88,7 +89,7 @@ export default function AuthModal({
 
         <form onSubmit={handleSubmit} className="p-4 space-y-3">
           <p className="font-sans text-xs text-muted leading-relaxed">
-            Sign in to approve/reject PRs, run the Coding Agent, or trigger verification. Read-only views work without signing in.
+            Sign in with a <code>reviewer</code> or <code>admin</code> account to approve/reject PRs, run Verification, or dispatch staging deploys. <code>viewer</code> is read-only; <code>admin</code> manages settings, channels, Kill Switch, and repo configs.
           </p>
 
           {!isConfigured && (

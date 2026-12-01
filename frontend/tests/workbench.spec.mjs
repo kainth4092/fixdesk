@@ -103,7 +103,7 @@ function attachEmptyBackendRoutes(page) {
       return route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ authenticated: true, username: "admin", csrf_token: "pw_test_csrf", configured: true }),
+        body: JSON.stringify({ authenticated: true, username: "admin", role: "admin", csrf_token: "pw_test_csrf", configured: true }),
       });
     }
 
@@ -416,7 +416,7 @@ function attachPopulatedBackendRoutes(page, fixtures, state = { dqShouldFailOnce
       return route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ authenticated: true, username: "admin", csrf_token: "pw_test_csrf", configured: true }),
+        body: JSON.stringify({ authenticated: true, username: "admin", role: "admin", csrf_token: "pw_test_csrf", configured: true }),
       });
     }
     if (p === "/sample-questions") {
@@ -506,7 +506,7 @@ function attachPopulatedBackendRoutes(page, fixtures, state = { dqShouldFailOnce
       return route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ authenticated: true, username: "admin", csrf_token: "pw_test_csrf", configured: true }),
+        body: JSON.stringify({ authenticated: true, username: "admin", role: "admin", csrf_token: "pw_test_csrf", configured: true }),
       });
     }
 

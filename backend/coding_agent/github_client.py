@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional
 import httpx
 
 from backend.coding_agent.policy import dual_redact_secrets
+from backend.hardening import retry_with_backoff
 
 logger = logging.getLogger("coding_agent_github")
 
@@ -145,8 +146,11 @@ class GitHubPrClient:
         practice_repo: Optional[str] = None,
         offline_store_path: Optional[Path] = None,
         client_factory: Optional[Callable[[], httpx.Client]] = None,
+        token_env: Optional[str] = None,
     ) -> None:
-        raw_tok = token if token is not None else os.environ.get("GITHUB_TOKEN", "")
+        env_key = (token_env or "GITHUB_TOKEN").strip() or "GITHUB_TOKEN"
+        raw_tok = token if token is not None else os.environ.get(env_key, "")
+        self.token_env = env_key
         self.token = "" if raw_tok.strip().startswith(("your_", "placeholder_")) else raw_tok.strip()
         env_repo = os.environ.get("GITHUB_ALLOWED_REPO", "") or os.environ.get("GITHUB_PRACTICE_REPO", "")
         self.practice_repo = (
@@ -289,9 +293,13 @@ class GitHubPrClient:
 
         own_client = self.client_factory() if self.client_factory else httpx.Client(timeout=15.0)
         try:
-            resp = own_client.get(
-                f"{GITHUB_API_BASE}/repos/{self.practice_repo}/pulls/{int(pr_number)}",
-                headers=self._auth_headers(),
+            resp = retry_with_backoff(
+                lambda: own_client.get(
+                    f"{GITHUB_API_BASE}/repos/{self.practice_repo}/pulls/{int(pr_number)}",
+                    headers=self._auth_headers(),
+                ),
+                max_attempts=3,
+                base_delay=0.3,
             )
             if resp.status_code != 200:
                 raise RuntimeError(f"GitHub get PR failed (HTTP {resp.status_code}).")
