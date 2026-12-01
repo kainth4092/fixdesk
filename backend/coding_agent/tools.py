@@ -79,6 +79,7 @@ class AllowlistedCodingTools:
         self.audit_callback = audit_callback
         self.audit_events: List[Dict[str, Any]] = []
         self.files_read: List[str] = []
+        self.files_written: List[str] = []
 
     def _record_audit(self, tool: str, files: List[str], result: str, details: Optional[Dict[str, Any]] = None) -> None:
         entry = {
@@ -208,6 +209,8 @@ class AllowlistedCodingTools:
 
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+        if rel_posix not in self.files_written:
+            self.files_written.append(rel_posix)
         self._record_audit("write_file", [rel_posix], f"Wrote {len(content.splitlines())} lines")
         return {"file_path": rel_posix, "lines": len(content.splitlines())}
 
@@ -239,6 +242,8 @@ class AllowlistedCodingTools:
 
         updated = existing.replace(old_text, new_text, 1)
         target.write_text(updated, encoding="utf-8")
+        if rel_posix not in self.files_written:
+            self.files_written.append(rel_posix)
         self._record_audit("apply_patch", [rel_posix], "Patched 1 occurrence")
         return {"file_path": rel_posix, "patched": True}
 
