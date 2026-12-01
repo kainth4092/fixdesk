@@ -11,6 +11,7 @@ import {
   BookOpen,
 } from "lucide-react";
 import ErrorState from "./ErrorState";
+import { authFetch } from "../lib/apiClient";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -87,7 +88,7 @@ export default function AddDataArea({
     formData.append("file", fileToUpload);
 
     try {
-      const res = await fetch(`${API_BASE}/upload/csv`, {
+      const res = await authFetch(`${API_BASE}/upload/csv`, {
         method: "POST",
         body: formData,
       });
@@ -136,7 +137,7 @@ export default function AddDataArea({
     filesToUpload.forEach((f) => formData.append("files", f));
 
     try {
-      const res = await fetch(`${API_BASE}/upload/documents`, {
+      const res = await authFetch(`${API_BASE}/upload/documents`, {
         method: "POST",
         body: formData,
       });
@@ -185,7 +186,7 @@ export default function AddDataArea({
     setPipelineError(null);
     setPipelineSuccess(null);
     try {
-      const res = await fetch(`${API_BASE}/pipeline/ingest-docs`, {
+      const res = await authFetch(`${API_BASE}/pipeline/ingest-docs`, {
         method: "POST",
       });
       const data = await res.json().catch(() => ({}));
@@ -214,7 +215,7 @@ export default function AddDataArea({
         setPipelineProgress("Uploading CSV file...");
         const formData = new FormData();
         formData.append("file", csvFile);
-        const csvRes = await fetch(`${API_BASE}/upload/csv`, {
+        const csvRes = await authFetch(`${API_BASE}/upload/csv`, {
           method: "POST",
           body: formData,
         });
@@ -229,7 +230,7 @@ export default function AddDataArea({
         setPipelineProgress(`Uploading ${docFiles.length} document(s)...`);
         const formData = new FormData();
         docFiles.forEach((f) => formData.append("files", f));
-        const docsRes = await fetch(`${API_BASE}/upload/documents`, {
+        const docsRes = await authFetch(`${API_BASE}/upload/documents`, {
           method: "POST",
           body: formData,
         });
@@ -241,7 +242,7 @@ export default function AddDataArea({
       }
 
       setPipelineProgress("Running PySpark schema discovery and cleaning...");
-      const res = await fetch(`${API_BASE}/pipeline/run`, {
+      const res = await authFetch(`${API_BASE}/pipeline/run`, {
         method: "POST",
       });
       const data = await res.json().catch(() => ({}));

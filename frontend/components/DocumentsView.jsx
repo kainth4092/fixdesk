@@ -5,6 +5,7 @@ import { Search, RefreshCw, Upload, X, BookOpen } from "lucide-react";
 import IndexCard from "./IndexCard";
 import Skeleton from "./Skeleton";
 import ErrorState from "./ErrorState";
+import { authFetch } from "../lib/apiClient";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -113,7 +114,7 @@ export default function DocumentsView({
     files.forEach((f) => formData.append("files", f));
 
     try {
-      const res = await fetch(`${API_BASE}/upload/documents`, {
+      const res = await authFetch(`${API_BASE}/upload/documents`, {
         method: "POST",
         body: formData,
       });

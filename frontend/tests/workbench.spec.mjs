@@ -78,6 +78,13 @@ function attachEmptyBackendRoutes(page) {
         }),
       });
     }
+    if (p === "/auth/me") {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ authenticated: false, username: null, csrf_token: null, configured: true }),
+      });
+    }
     if (p === "/sample-questions") {
       return route.fulfill({
         status: 200,
@@ -92,6 +99,14 @@ function attachEmptyBackendRoutes(page) {
         body: JSON.stringify({ status: "SUCCESS", conversations: [] }),
       });
     }
+    if (p === "/auth/me") {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ authenticated: true, username: "admin", csrf_token: "pw_test_csrf", configured: true }),
+      });
+    }
+
     if (p === "/data-quality") {
       return route.fulfill({
         status: 404,
@@ -397,6 +412,13 @@ function attachPopulatedBackendRoutes(page, fixtures, state = { dqShouldFailOnce
       });
     }
 
+    if (p === "/auth/me") {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ authenticated: true, username: "admin", csrf_token: "pw_test_csrf", configured: true }),
+      });
+    }
     if (p === "/sample-questions") {
       return route.fulfill({
         status: 200,
@@ -477,6 +499,14 @@ function attachPopulatedBackendRoutes(page, fixtures, state = { dqShouldFailOnce
         status: 200,
         contentType: "text/event-stream; charset=utf-8",
         body: sseBody,
+      });
+    }
+
+    if (p === "/auth/me") {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ authenticated: true, username: "admin", csrf_token: "pw_test_csrf", configured: true }),
       });
     }
 

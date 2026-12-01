@@ -657,7 +657,7 @@ def test_mcp_tools_path_traversal_and_skip_enforcement(fixture_repo):
     assert key_block["status"] == "ERROR"
 
 
-def test_fastapi_projects_endpoints_zero_secret_leakage(fixture_repo, monkeypatch):
+def test_fastapi_projects_endpoints_zero_secret_leakage(fixture_repo, monkeypatch, operator_auth):
     """Verify FastAPI /projects endpoints expose real counts, skipped filenames without values, and cited answers."""
     store = InMemoryCodeStore()
     monkeypatch.setenv("PROJECTS_CONFIG_PATH", fixture_repo["config"])
@@ -667,8 +667,9 @@ def test_fastapi_projects_endpoints_zero_secret_leakage(fixture_repo, monkeypatc
 
     try:
         client = TestClient(app)
+        csrf_headers = operator_auth(client)
 
-        idx_resp = client.post("/projects/demo-orders/index", json={"incremental": False})
+        idx_resp = client.post("/projects/demo-orders/index", json={"incremental": False}, headers=csrf_headers)
         assert idx_resp.status_code == 200
         idx_data = idx_resp.json()
         assert idx_data["indexed_files"] >= 4

@@ -119,3 +119,35 @@ Every `plan`, `test_first`, and `edit` step calls `check_budget_available()` bef
 
 ### 34. How could you swap in an external CLI coding agent later without rewriting Support Desk?
 `backend/coding_agent/adapter.py` defines the narrow `CodingAgentAdapter` interface (`run_ticket(...) -> CodingAgentResult`). Support Desk calls `get_coding_agent_adapter()`, defaulting to `LangGraphCodingAgent`, so any future headless CLI adapter can plug in cleanly while preserving identical audit logging and UI rendering.
+
+---
+
+### 35. How does FixDesk protect the Web UI approval endpoints without adding a heavy user database?
+`backend/auth.py` implements single-user operator auth using Python stdlib `hashlib.scrypt` (`ADMIN_PASSWORD_HASH` in `.env`), `HMAC-SHA256`-signed `httpOnly`, `SameSite=Lax` session cookies (`SESSION_SECRET`), a per-session `X-CSRF-Token` header verified on all mutations, and a sliding-window login rate limiter (`429` after 5 failed attempts in 60s), while keeping read-only views accessible.
+
+### 36. Why can a chat channel message or webhook never approve a ticket, even if an admin sends `"approve"` from their verified phone?
+Channel messages carry no browser `httpOnly` cookie or CSRF token and are always treated as untrusted input. `detect_untrusted_injection` flags channel `"approve"` commands cleanly without altering ticket state, `POST /support/messages` returns `HTTP 403` for approval actions, and `/support/tickets/{id}/approve` enforces both an authenticated Web UI session and CSRF header—forcing the reviewer to inspect the diff and before/after screenshots before approving.
+
+### 37. How does FixDesk prevent cross-site request forgery (CSRF) on approve/reject actions?
+When `/auth/login` or `/auth/me` issues or verifies a session cookie, a cryptographically random per-session `csrf_token` is embedded inside the HMAC-signed session payload. Every mutating request must echo that token in the `X-CSRF-Token` request header (`require_operator_csrf` validates it in constant time with `hmac.compare_digest`, rejecting mismatches with `HTTP 403`).
+
+### 38. How does Phase 4 verify UI fixes before human approval?
+`backend/verification/verifier.py` checks out clean temporary worktrees for `base_branch` and `fix/*`, starts both frontends on free ephemeral localhost ports (`TESTING=1`, sanitized environment, test data only), and executes `playwright_runner.mjs` (`playwright` + `@axe-core/playwright`) at `390px` and `1440px` to capture before/after PNGs, console errors, HTTP `>=400`/failed requests, horizontal overflow, and WCAG AA accessibility violations.
+
+### 39. What happens if Playwright or Axe finds a console error or accessibility violation?
+The verifier sets `passed = False`, stores the evidence (`console_errors`, `failed_requests`, `axe_violations`, screenshots) under `./data/verifications/<ticket_id>/`, moves the ticket status to **`verification_failed`** (explicitly clearing any `approval_token` so it can never appear as `fix_ready`), logs `VERIFICATION_FAILED` in `audit_log`, and sends a concise failure reply on the original thread.
+
+### 40. Why store screenshots in `./data/verifications/` instead of PostgreSQL/RDS or git?
+Binary PNG screenshots bloat git history and relational backups, and keeping large blobs in low-cost RDS adds unnecessary storage/network overhead. Storing PNGs and `report.json` in a git-ignored local directory outside the repository source tree—served read-only with strict filename sanitization (`resolve_evidence_file`)—keeps databases small and clean while surfacing before/after visuals directly in the UI.
+
+### 41. How does Playwright verification avoid leaking `.env` secrets or personal customer data?
+Isolated verification servers start with `_sanitized_server_env()`, which strips `GOOGLE_API_KEY`, `GITHUB_TOKEN`, `TELEGRAM_BOT_TOKEN`, `SESSION_SECRET`, and production `DATABASE_URL`, setting `TESTING=1` and pointing only at `fixdesk_test` / synthetic fixture data. Additionally, `playwright_runner.mjs` and `storage.py` run dual secret redaction over all captured errors, logs, and `report.json`.
+
+### 42. How does FixDesk detect when a human merges a PR on GitHub when running on a laptop with no public URL?
+`PrPollerWorker` (`backend/coding_agent/pr_poller.py`) polls the GitHub Pulls API every `60` seconds—but queries GitHub **only** while at least one FixDesk ticket still has an open PR (`investigating`, `verification_failed`, `fix_ready`, `approved`). When `merged=True` or `state=closed` is observed, it transitions the ticket to `merged`/`closed`, records `audit_log`, and posts the final channel reply.
+
+### 43. How is the optional `/webhooks/github` handler secured and kept safe in local/EC2 environments?
+When `GITHUB_WEBHOOK_SECRET` is unset, `POST /webhooks/github` remains disabled (`HTTP 503`). When configured, it computes the HMAC-SHA256 digest over raw request bytes, compares against `X-Hub-Signature-256` with `hmac.compare_digest` (`403` on mismatch), processes only merge/close state updates, and still forbids webhooks from approving tickets.
+
+### 44. What does `AUTO_MERGE_ON_APPROVAL` do and what is its safe default?
+It defaults strictly to **`false`**, meaning Web UI approval marks the PR accepted in GitHub (`post_pr_comment`), updates status to `approved`, and notifies the channel while a human clicks Merge on GitHub. Only if an admin explicitly enables `AUTO_MERGE_ON_APPROVAL=true` in config **and** GitHub check-runs/commit statuses all pass does FixDesk call `merge_pull_request` after human UI approval.

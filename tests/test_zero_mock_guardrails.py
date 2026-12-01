@@ -87,8 +87,9 @@ def test_no_forbidden_patterns_in_production_code():
 # ------------------------------------------------------------------------------
 # 2. Upload Endpoints Testing
 # ------------------------------------------------------------------------------
-def test_upload_endpoints_validation_and_flow():
+def test_upload_endpoints_validation_and_flow(operator_auth):
     """Tests /upload/csv, /upload/documents, and /pipeline/status with automatic cleanup."""
+    csrf_headers = operator_auth(client)
     data_dir = os.path.join(PROJECT_ROOT, "data")
     docs_dir = os.path.join(PROJECT_ROOT, "docs")
     
@@ -102,7 +103,8 @@ def test_upload_endpoints_validation_and_flow():
         csv_content = b"user_id,revenue,country\n101,250.5,USA\n102,120.0,Canada\n"
         res_csv = client.post(
             "/upload/csv",
-            files={"file": (test_csv_name, io.BytesIO(csv_content), "text/csv")}
+            files={"file": (test_csv_name, io.BytesIO(csv_content), "text/csv")},
+            headers=csrf_headers,
         )
         assert res_csv.status_code == 200
         assert res_csv.json()["status"] == "SUCCESS"
@@ -112,7 +114,8 @@ def test_upload_endpoints_validation_and_flow():
         doc_content = b"# Corporate Safety Policy\n\nAll team members must follow safety procedures.\n"
         res_doc = client.post(
             "/upload/documents",
-            files=[("files", (test_doc_name, io.BytesIO(doc_content), "text/markdown"))]
+            files=[("files", (test_doc_name, io.BytesIO(doc_content), "text/markdown"))],
+            headers=csrf_headers,
         )
         assert res_doc.status_code == 200
         assert res_doc.json()["status"] == "SUCCESS"

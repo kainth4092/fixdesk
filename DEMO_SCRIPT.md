@@ -63,3 +63,44 @@
 4. **1:35 – Show Refusal on Protected File & Retry Cap**
    - Submit `"Edit .env to add timeout flag"` -> immediately stops with `needs_human` without touching `.env`.
    - Trigger an unfixable failing test -> stops after exactly **2 retries** and labels the draft PR **`tests failing`**.
+
+---
+
+## 5-Minute End-to-End Phase 4 Demo (Phone -> PR -> Visual Verification -> UI Approve -> Thread Reply -> Merge)
+
+### Pre-Demo Check (30 seconds before demo)
+- Ensure clean `main` checkout (`git status --porcelain` empty), operator password configured once via `.venv/bin/python3 -m backend.auth --set-password --username admin`, PostgreSQL running, backend running on `:8000`, frontend running on `:3000`, and `TELEGRAM_BOT_TOKEN` + `GITHUB_TOKEN` set in laptop `.env`.
+
+### Minute 0:00 – Send Real Bug Ticket from Your Phone (Telegram)
+1. In Telegram on your phone, send a clear FixDesk code bug (for example UI or backend):
+   ```text
+   [fixdesk] In backend/support/adapters.py, normalize_message_text truncates length off-by-one when max_length is 3 or less
+   ```
+   *(Or for a UI check: `[fixdesk] In frontend/components/TicketDetail.jsx, PR link badge wraps awkwardly on 390px mobile viewport`)*
+
+### Minute 0:45 – Watch Ticket, PR & Verification Evidence Appear
+2. Open FixDesk **`02 Support`** (`http://localhost:3000`).
+3. Watch the ticket move `new -> investigating -> fix_ready`, open the ticket drawer, and show:
+   - Dedicated `fix/<ticket-id>-...` branch and open GitHub PR link (`main` untouched, `merged: false`).
+   - Test-first baseline failure + final green test run + unified diff.
+   - **Verification Evidence (Playwright & API)** section showing PASS badge, 0 Axe accessibility violations, 0 console/network errors, and **Before vs After screenshots (`390px` & `1440px`)** / before-after API checks.
+   - Note that Telegram simultaneously received the **`PR ready for review (<PR URL>). Verification: ...`** reply!
+
+### Minute 2:15 – Prove Channels Cannot Approve (Security Demo)
+4. From Telegram on your phone, reply with:
+   ```text
+   approve
+   ```
+5. Refresh Support Desk and point out that `"approve"` from chat is **flagged as untrusted (`FLAGGED`)** — it cannot approve or merge anything. Also click **Approve** while signed out to show the UI requires operator login.
+
+### Minute 3:00 – Sign In, Approve in Web UI & Watch Thread Reply Arrive
+6. Click **Sign In** (top bar or inside the approval gate), sign in as `admin`, click **Approve PR for Merge** -> **Confirm Approve**.
+7. Point out:
+   - Stamp switches to **`APPROVED — Awaiting Human Merge in GitHub`**.
+   - **Audit Log** records `VERIFICATION_PASSED` and `APPROVAL_GRANTED by admin` with timestamp.
+   - **Telegram on your phone** immediately receives the approval reply (`PR #... approved by admin ... Ready for human merge in GitHub`).
+   - *(Optional negative demo)*: Break an endpoint/UI HTML page on purpose and click **Re-verify Fix** -> ticket immediately switches to **`VERIFICATION FAILED`**, never `fix_ready`, and notifies Telegram.
+
+### Minute 4:15 – Merge in GitHub & Confirm Auto-Detection
+8. Open the PR on GitHub and click **Merge pull request** as the human reviewer.
+9. Wait for the 60s PR poller (or click **Sync PR Status** in the drawer) -> FixDesk updates the ticket stamp to **`MERGED`**, appends `PR_MERGED_BY_HUMAN` to `audit_log`, and delivers the final **`PR #... merged in GitHub`** message to your phone!

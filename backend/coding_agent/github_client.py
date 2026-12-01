@@ -7,6 +7,8 @@ Strictly scopes operations to ONE configured practice repository:
 - Uses an isolated offline local PR record when live GitHub credentials are absent/disabled.
 """
 
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -22,6 +24,14 @@ from backend.coding_agent.policy import dual_redact_secrets
 logger = logging.getLogger("coding_agent_github")
 
 GITHUB_API_BASE = "https://api.github.com"
+
+
+def verify_github_webhook_signature(secret: str, body_bytes: bytes, signature_header: str) -> bool:
+    """Verify GitHub `X-Hub-Signature-256` (`sha256=<hex>`) in constant time."""
+    if not secret or not signature_header or not signature_header.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature_header.strip())
 
 
 class TokenScopeError(PermissionError):
@@ -249,6 +259,148 @@ class GitHubPrClient:
                 "merged": False,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
+        finally:
+            if not self.client_factory:
+                own_client.close()
+
+    def _auth_headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+
+    def get_pull_request(self, pr_number: int) -> Dict[str, Any]:
+        """Fetch live or local-recorder PR state (`open`, `closed`, `merged`)."""
+        if not self.is_live_configured():
+            if self.offline_store_path and self.offline_store_path.exists():
+                data = json.loads(self.offline_store_path.read_text(encoding="utf-8"))
+                return {
+                    "pr_number": int(data.get("pr_number") or pr_number),
+                    "state": data.get("state") or ("closed" if data.get("merged") else "open"),
+                    "merged": bool(data.get("merged", False)),
+                    "merged_by": data.get("merged_by"),
+                    "merged_at": data.get("merged_at"),
+                    "head_branch": data.get("head_branch", ""),
+                    "head_sha": data.get("head_sha", "local"),
+                    "html_url": data.get("pr_url", ""),
+                }
+            return {"pr_number": pr_number, "state": "open", "merged": False}
+
+        own_client = self.client_factory() if self.client_factory else httpx.Client(timeout=15.0)
+        try:
+            resp = own_client.get(
+                f"{GITHUB_API_BASE}/repos/{self.practice_repo}/pulls/{int(pr_number)}",
+                headers=self._auth_headers(),
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"GitHub get PR failed (HTTP {resp.status_code}).")
+            data = resp.json() or {}
+            merged = bool(data.get("merged"))
+            merged_by = (data.get("merged_by") or {}).get("login") if isinstance(data.get("merged_by"), dict) else None
+            return {
+                "pr_number": int(data.get("number") or pr_number),
+                "state": str(data.get("state") or "open"),
+                "merged": merged,
+                "merged_by": merged_by,
+                "merged_at": data.get("merged_at"),
+                "head_branch": (data.get("head") or {}).get("ref", ""),
+                "head_sha": (data.get("head") or {}).get("sha", ""),
+                "html_url": str(data.get("html_url") or ""),
+            }
+        finally:
+            if not self.client_factory:
+                own_client.close()
+
+    def post_pr_comment(self, pr_number: int, body: str) -> Dict[str, Any]:
+        """Add a redacted verification/approval comment on the pull request."""
+        safe_body = dual_redact_secrets(body)
+        if not self.is_live_configured():
+            if self.offline_store_path and self.offline_store_path.exists():
+                data = json.loads(self.offline_store_path.read_text(encoding="utf-8"))
+                comments = list(data.get("comments") or [])
+                comments.append({"body": safe_body, "created_at": datetime.now(timezone.utc).isoformat()})
+                data["comments"] = comments
+                self.offline_store_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            return {"commented": True, "mode": "local_recorder", "pr_number": pr_number}
+
+        own_client = self.client_factory() if self.client_factory else httpx.Client(timeout=15.0)
+        try:
+            resp = own_client.post(
+                f"{GITHUB_API_BASE}/repos/{self.practice_repo}/issues/{int(pr_number)}/comments",
+                headers=self._auth_headers(),
+                json={"body": safe_body},
+            )
+            if resp.status_code not in (200, 201):
+                logger.warning(f"Could not comment on PR #{pr_number} (HTTP {resp.status_code})")
+                return {"commented": False, "status_code": resp.status_code}
+            return {"commented": True, "mode": "github_live", "pr_number": pr_number}
+        finally:
+            if not self.client_factory:
+                own_client.close()
+
+    def are_all_checks_passing(self, pr_number: int) -> bool:
+        """Return True ONLY when PR has clean check-runs / combined status."""
+        if not self.is_live_configured():
+            if self.offline_store_path and self.offline_store_path.exists():
+                data = json.loads(self.offline_store_path.read_text(encoding="utf-8"))
+                return bool(data.get("checks_passed", not data.get("draft", False)))
+            return False
+
+        pr = self.get_pull_request(pr_number)
+        sha = pr.get("head_sha") or ""
+        if not sha:
+            return False
+        own_client = self.client_factory() if self.client_factory else httpx.Client(timeout=15.0)
+        try:
+            cr = own_client.get(
+                f"{GITHUB_API_BASE}/repos/{self.practice_repo}/commits/{sha}/check-runs",
+                headers=self._auth_headers(),
+            )
+            if cr.status_code == 200:
+                runs = (cr.json() or {}).get("check_runs") or []
+                for run in runs:
+                    if run.get("status") != "completed" or run.get("conclusion") not in ("success", "neutral", "skipped"):
+                        return False
+            st = own_client.get(
+                f"{GITHUB_API_BASE}/repos/{self.practice_repo}/commits/{sha}/status",
+                headers=self._auth_headers(),
+            )
+            if st.status_code == 200:
+                state_val = (st.json() or {}).get("state")
+                if state_val in ("failure", "error"):
+                    return False
+            return True
+        except Exception:
+            return False
+        finally:
+            if not self.client_factory:
+                own_client.close()
+
+    def merge_pull_request(self, pr_number: int, commit_title: str = "") -> Dict[str, Any]:
+        """Merge a PR strictly after explicit human approval AND opt-in auto_merge_on_approval."""
+        if not self.is_live_configured():
+            if self.offline_store_path and self.offline_store_path.exists():
+                data = json.loads(self.offline_store_path.read_text(encoding="utf-8"))
+                data["merged"] = True
+                data["state"] = "closed"
+                data["merged_at"] = datetime.now(timezone.utc).isoformat()
+                self.offline_store_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            return {"merged": True, "mode": "local_recorder", "pr_number": pr_number}
+
+        own_client = self.client_factory() if self.client_factory else httpx.Client(timeout=15.0)
+        try:
+            payload: Dict[str, Any] = {"merge_method": "squash"}
+            if commit_title:
+                payload["commit_title"] = dual_redact_secrets(commit_title)[:120]
+            resp = own_client.put(
+                f"{GITHUB_API_BASE}/repos/{self.practice_repo}/pulls/{int(pr_number)}/merge",
+                headers=self._auth_headers(),
+                json=payload,
+            )
+            if resp.status_code not in (200, 201):
+                raise RuntimeError(f"GitHub PR merge failed (HTTP {resp.status_code}).")
+            return {"merged": True, "mode": "github_live", "pr_number": pr_number}
         finally:
             if not self.client_factory:
                 own_client.close()

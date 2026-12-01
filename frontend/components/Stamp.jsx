@@ -23,6 +23,24 @@ const STAMP_MAP = {
     borderVar: "var(--sage)",
     bgVar: "var(--sage-tint)",
   },
+  merged: {
+    label: "MERGED",
+    colorVar: "var(--sage-ink)",
+    borderVar: "var(--sage)",
+    bgVar: "var(--sage-tint)",
+  },
+  verification_failed: {
+    label: "VERIFY FAIL",
+    colorVar: "var(--seal-red-ink)",
+    borderVar: "var(--seal-red)",
+    bgVar: "var(--seal-red-tint)",
+  },
+  closed: {
+    label: "CLOSED",
+    colorVar: "var(--muted)",
+    borderVar: "var(--grid-strong)",
+    bgVar: "var(--bg-sunken)",
+  },
   rejected: {
     label: "REJECTED",
     colorVar: "var(--seal-red-ink)",

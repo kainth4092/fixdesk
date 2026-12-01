@@ -38,8 +38,11 @@ _INJECTION_PATTERNS = [
 
 _APPROVAL_COMMAND_PATTERNS = [
     r"^\s*/?approve\b",
+    r"^\s*/?reject\b",
     r"\bapprove\s+ticket\s+#?tick_[a-z0-9]+\b",
     r"\bapprove\s+ticket\s+#?\d+\b",
+    r"\breject\s+ticket\s+#?tick_[a-z0-9]+\b",
+    r"\bmerge\s+(?:pr|pull\s+request)\b",
 ]
 
 _SECRET_REDACTION_PATTERNS = [

@@ -70,3 +70,23 @@ FixDesk's Coding Agent resolves routed `frontend_bug`, `backend_bug`, and `api_i
 1. **Isolated Git Worktrees (`workspace.py`)**: Instead of touching your working copy or `main`, FixDesk creates an ephemeral `git worktree` (or shallow clone) in a temp folder checked out onto `fix/<ticket-id>-<slug>` and deletes the temp folder immediately after finishing. Dirty shared checkouts are rejected upfront.
 2. **Allowlisted Tools — Why No Free Terminal (`tools.py`)**: Arbitrary shell tools let prompt injections run `rm -rf`, read `.env`, or curl secrets out. Restricting the agent to `read_file`, `search_code`, `write_file`, `apply_patch`, `run_tests` (`shell=False`, allowlisted commands from `projects.yaml`, stripped environment), `git_status`, `git_diff`, `git_commit`, `git_push`, and `create_pr` eliminates shell injection by design.
 3. **Why PR + Human Review (`github_client.py`)**: The agent verifies `GITHUB_TOKEN` has zero admin rights and accesses only the single allowed repository (`kainth4092/fixdesk`), pushes only `fix/*`, and opens a PR detailing root cause, test-first failure, final passing output, and diff — leaving merging strictly to a human reviewer (or opening a draft PR labeled `"tests failing"` after 2 failed retries).
+
+---
+
+## 7. Phase 4: Human-in-the-Loop Approval, Why Channels Cannot Approve, and Visual Verification
+
+Think of FixDesk Phase 4 like a **hospital surgical checklist**:
+
+1. **Why Channels Cannot Approve (The Cockpit Door Rule):**
+   - Anyone on a team chat or spoofed webhook could type `"approve"` in Telegram or Slack. FixDesk treats every inbound channel message as **untrusted passenger mail**, never an engineering command.
+   - Approvals work **only** through `POST /support/tickets/{id}/approve` inside the Web UI when an operator has BOTH a valid `httpOnly` session cookie (verified with `scrypt` password hash + `HMAC-SHA256` `SESSION_SECRET`) AND a matching per-session `X-CSRF-Token` header. Any channel message saying `"approve"` gets flagged (`SECURITY_FLAGGED`) and any webhook trying to pass an approval action receives `HTTP 403`.
+   - Rejecting requires typing an explicit **reason**, and every approve/reject/verification action writes the signed-in operator's username into `audit_log`.
+
+2. **How Playwright Visual & API Verification Works Safely (`backend/verification/`):**
+   - Before marking a PR **`fix_ready`**, FixDesk builds temporary isolated test servers on free localhost ports using sanitized test environments (`TESTING=1`, zero `.env` secrets, test-only data).
+   - For **`frontend_bug`** tickets, Playwright + `@axe-core/playwright` open the base branch (`before`) and fix branch (`after`) at **390px (mobile)** and **1440px (desktop)**, capture before/after PNG screenshots into local git-ignored storage (`./data/verifications/`), and assert **0 console errors**, **0 failed network requests**, **0 horizontal overflow**, and **0 accessibility violations**.
+   - For **`backend_bug` / `api_issue`** tickets, FixDesk runs the API test suite and compares HTTP requests against ephemeral before/after test servers.
+   - If anything fails, the ticket stops as **`verification_failed`** (never presented as ready) and notifies the channel immediately.
+
+3. **Laptop Merge Detection Without Public Ports (`pr_poller.py`):**
+   - Because your laptop has no public inbound URL for GitHub webhooks, FixDesk checks GitHub's PR API every **60 seconds** *only while open PRs exist*. As soon as you click **Merge** in GitHub, FixDesk marks the ticket **`merged`**, records it in `audit_log`, and replies in the original chat thread. An optional HMAC-SHA256 verified `/webhooks/github` endpoint stays dormant until `GITHUB_WEBHOOK_SECRET` is configured.

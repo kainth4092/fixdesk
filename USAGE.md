@@ -199,3 +199,25 @@ Run the autonomous Coding Agent locally on your laptop (never on `< 1 GB` RAM EC
 2. Add a fine-grained `GITHUB_TOKEN` scoped **only** to `kainth4092/fixdesk` (`Contents: Read and write`, `Pull requests: Read and write`, **zero Administration**) plus `GITHUB_ALLOWED_REPO=kainth4092/fixdesk` to your laptop `.env`. *(Update local git remote if needed: `git remote set-url origin https://github.com/kainth4092/fixdesk.git`.)*
 3. Index the repo (`./.venv/bin/python3 -m project_init index fixdesk`), then send a bug ticket via Telegram or `+ Simulate Client` (Target Project: `fixdesk`) or click **Run Coding Agent** in `02 Support` -> Ticket Detail.
 4. Inspect the isolated `fix/<ticket-id>-...` temporary worktree run, test-first baseline failure, final test pass, diff, tool audit log, daily AI budget guard, and PR link (`main` stays untouched and PR is never auto-merged). See [PHASE3_DESIGN.md](PHASE3_DESIGN.md).
+
+---
+
+## 10. Phase 4 Operator Login, Playwright/API Verification & PR Merge Loop
+
+1. **Configure Single-User Operator Login (One-Time Setup on Laptop or EC2)**:
+   Run the CLI helper to write `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH` (`scrypt`), and `SESSION_SECRET` (`HMAC-SHA256`) directly into `.env` without printing secrets:
+   ```bash
+   .venv/bin/python3 -m backend.auth --set-password --username admin
+   ```
+   - Read-only views work without login; **Approve, Reject, Run Coding Agent, Verify, PR Sync, Channel Toggle, Upload, Pipeline, and Project Index** strictly require a signed-in operator `httpOnly` cookie + `X-CSRF-Token`.
+   - Failed logins are rate-limited (`5` failed attempts per `60s` window -> HTTP `429`).
+2. **Playwright & Backend Verification Evidence**:
+   - Frontend tickets (`frontend_bug`) spin up isolated base vs fix test servers on free loopback ports (`TESTING=1`, test data only), capture **Before / After screenshots at `390px` and `1440px`**, check console errors, HTTP `>=400`/network failures, and `@axe-core/playwright` accessibility rules, storing evidence on local git-ignored disk under `VERIFICATION_STORAGE_DIR=./data/verifications/<ticket_id>/` (never in git or RDS).
+   - Backend/API tickets (`backend_bug`, `api_issue`) run API tests + before/after endpoint requests against ephemeral test servers.
+   - A redacted summary + FixDesk ticket UI link is posted as a comment on the GitHub PR.
+   - Any verification failure sets ticket status to **`verification_failed`** (never `fix_ready`) and notifies the originating channel thread.
+3. **Human Approval & GitHub Merge Detection**:
+   - Sign in using **Sign In** in the FixDesk header, inspect the diff and Before/After evidence in `02 Support`, and click **Approve PR for Merge** (2-step confirmation) or **Reject** (non-empty reason required).
+   - Approving leaves the PR unmerged for human merge in GitHub (`AUTO_MERGE_ON_APPROVAL=false` default).
+   - **Laptop PR Polling**: `PrPollerWorker` polls GitHub every `60s` (`PR_POLL_INTERVAL_SECONDS=60`) while at least one FixDesk PR is open, detects when you merge or close the PR in GitHub, updates ticket status (`merged` / `closed`), writes `audit_log`, and sends the final thread reply.
+   - **Optional EC2 Signed Webhook**: When deploying somewhere with a public HTTPS URL, set `GITHUB_WEBHOOK_SECRET` in `.env` to enable `POST /webhooks/github` (`X-Hub-Signature-256` verified). When unset, `/webhooks/github` stays disabled cleanly (`HTTP 503`).

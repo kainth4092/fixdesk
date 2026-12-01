@@ -28,6 +28,12 @@ class ProjectConfig:
     protected_paths: List[str] = field(default_factory=list)
     max_files_changed: int = 4
     max_lines_changed: int = 120
+    auto_merge_on_approval: bool = False
+    frontend_dir: str = ""
+    frontend_start_cmd: str = ""
+    verify_urls: List[str] = field(default_factory=lambda: ["/"])
+    e2e_commands: List[str] = field(default_factory=list)
+    backend_health_path: str = "/health"
     include: List[str] = field(default_factory=list)
     exclude: List[str] = field(default_factory=list)
     channels: Dict[str, List[str]] = field(default_factory=dict)
@@ -109,6 +115,12 @@ def load_projects_config(config_path: Optional[str] = None) -> List[ProjectConfi
                 protected_paths=[str(g).strip() for g in (entry.get("protected_paths") or []) if str(g).strip()],
                 max_files_changed=max(1, int(entry.get("max_files_changed", 4) or 4)),
                 max_lines_changed=max(10, int(entry.get("max_lines_changed", 120) or 120)),
+                auto_merge_on_approval=bool(entry.get("auto_merge_on_approval", False)),
+                frontend_dir=str(entry.get("frontend_dir", "")).strip(),
+                frontend_start_cmd=str(entry.get("frontend_start_cmd", "")).strip(),
+                verify_urls=[str(u).strip() for u in (entry.get("verify_urls") or ["/"]) if str(u).strip()],
+                e2e_commands=[str(c).strip() for c in (entry.get("e2e_commands") or []) if str(c).strip()],
+                backend_health_path=str(entry.get("backend_health_path", "/health")).strip() or "/health",
                 include=[str(g) for g in (entry.get("include") or [])],
                 exclude=[str(g) for g in (entry.get("exclude") or [])],
                 channels=channels_map,

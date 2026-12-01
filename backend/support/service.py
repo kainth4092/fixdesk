@@ -73,6 +73,11 @@ def ensure_support_channel_columns(force: bool = False) -> None:
             "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS attachments JSONB DEFAULT '[]'::jsonb;",
             "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS thread_followups JSONB DEFAULT '[]'::jsonb;",
             "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS coding_agent_run JSONB DEFAULT '{}'::jsonb;",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS verification_report JSONB DEFAULT '{}'::jsonb;",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS approved_by VARCHAR(128);",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS merged_by VARCHAR(128);",
+            "ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS merged_at TIMESTAMPTZ;",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_support_tickets_channel_ext_id ON support_tickets(channel, external_message_id) WHERE external_message_id IS NOT NULL;",
             "CREATE INDEX IF NOT EXISTS idx_support_tickets_channel_thread ON support_tickets(channel, thread_id) WHERE thread_id IS NOT NULL;",
             "CREATE INDEX IF NOT EXISTS idx_support_tickets_sender_rate ON support_tickets(channel, sender_id, created_at);",
@@ -541,7 +546,8 @@ def ingest_channel_message(
         support_graph.invoke(initial_state, config=config)
 
         final_ticket = get_support_ticket(ticket_id)
-        # Auto-run Phase 3 Coding Agent ONLY outside offline unit tests and ONLY when target repo is an allowed repo
+        coding_verified_replied = False
+        # Auto-run Phase 3 Coding Agent + Phase 4 Verification ONLY outside offline unit tests and ONLY for allowed repo
         if (
             final_ticket
             and not os.environ.get("PYTEST_CURRENT_TEST")
@@ -551,16 +557,21 @@ def ingest_channel_message(
         ):
             try:
                 from project_init.config import get_project_config
-                from backend.coding_agent import get_coding_agent_adapter
 
                 proj_cfg = get_project_config(final_ticket.get("target_project") or "fixdesk")
                 if proj_cfg.is_allowed_repo:
-                    get_coding_agent_adapter().run_ticket(final_ticket)
-                    final_ticket = get_support_ticket(ticket_id) or final_ticket
+                    out = trigger_coding_agent_for_ticket(
+                        ticket_id,
+                        operator_name="auto_triage",
+                        run_verification=True,
+                        channel_adapter=resolved_adapter if (notify_on_channel and is_external) else None,
+                    )
+                    final_ticket = out.get("ticket") or get_support_ticket(ticket_id) or final_ticket
+                    coding_verified_replied = bool(out.get("verification_report"))
             except Exception as exc:
                 logger.warning(f"Coding Agent auto-run skipped for {ticket_id}: {redact_secrets(str(exc))}")
 
-        if final_ticket and notify_on_channel and is_external:
+        if final_ticket and notify_on_channel and is_external and not coding_verified_replied:
             status_msg = _format_post_triage_reply(final_ticket)
             _dispatch_channel_reply(final_ticket, status_msg, adapter=resolved_adapter)
 
@@ -677,19 +688,179 @@ def get_support_ticket(ticket_id: str) -> Optional[Dict[str, Any]]:
             conn.close()
 
 
+def _parse_json_field(val: Any, default: Any) -> Any:
+    if isinstance(val, str):
+        try:
+            return json.loads(val)
+        except Exception:
+            return default
+    return val if val is not None else default
+
+
+def _apply_verification_result(
+    ticket_id: str,
+    report: Dict[str, Any],
+    *,
+    operator_name: str = "verification_runner",
+    adapter: Optional[ChannelAdapter] = None,
+) -> Dict[str, Any]:
+    """Persist Phase 4 verification report, update ticket state (`fix_ready` or `verification_failed`), log audit, and reply."""
+    ticket = get_support_ticket(ticket_id)
+    if not ticket:
+        raise ValueError(f"Ticket '{ticket_id}' not found.")
+
+    passed = bool(report.get("passed"))
+    coding_run = dict(_parse_json_field(ticket.get("coding_agent_run"), {}))
+    if coding_run.get("status") == "tests_failing" or coding_run.get("final_test_passed") is False:
+        passed = False
+        report = {**report, "passed": False}
+
+    coding_run["verification"] = {
+        "passed": passed,
+        "kind": report.get("kind"),
+        "one_line_summary": report.get("one_line_summary"),
+        "verified_at": report.get("verified_at"),
+        "screenshots": report.get("screenshots") or [],
+    }
+    new_status = "fix_ready" if passed else "verification_failed"
+    approval_token = ticket.get("approval_token") or (f"tok_{uuid.uuid4().hex[:12]}" if passed else None)
+    if not passed:
+        approval_token = None
+
+    pr_url = coding_run.get("pr_url") or ""
+    pr_num = coding_run.get("pr_number")
+    ver_line = str(report.get("one_line_summary") or ("Verification PASS" if passed else "Verification FAIL"))
+    if passed:
+        reply_msg = (
+            f"Ticket #{ticket_id}: PR #{pr_num or ''} ready for review ({pr_url}). "
+            f"Verification: {ver_line}. Approve or reject in the FixDesk UI."
+        ).strip()
+    else:
+        reply_msg = (
+            f"Ticket #{ticket_id}: Verification FAILED — fix not marked ready"
+            f"{f' ({pr_url})' if pr_url else ''}. Verification: {ver_line}."
+        )
+
+    conn = get_db_connection(readonly=False)
+    try:
+        conn.autocommit = True
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE support_tickets
+            SET status = %s,
+                approval_token = %s,
+                verification_report = %s,
+                coding_agent_run = %s,
+                reply_message = %s,
+                updated_at = NOW()
+            WHERE id = %s;
+            """,
+            (
+                new_status,
+                approval_token,
+                json.dumps(report, default=str),
+                json.dumps(coding_run, default=str),
+                reply_msg,
+                ticket_id,
+            ),
+        )
+        cur.execute(
+            """
+            INSERT INTO audit_log (ticket_id, action, performed_by, details)
+            VALUES (%s, %s, %s, %s);
+            """,
+            (
+                ticket_id,
+                "VERIFICATION_PASSED" if passed else "VERIFICATION_FAILED",
+                operator_name,
+                json.dumps({"passed": passed, "summary": ver_line, "pr_number": pr_num}, default=str),
+            ),
+        )
+        cur.close()
+    finally:
+        conn.close()
+
+    updated = get_support_ticket(ticket_id) or ticket
+    _dispatch_channel_reply(updated, reply_msg, adapter=adapter)
+    return updated
+
+
+def run_ticket_verification(
+    ticket_id: str,
+    *,
+    operator_name: str = "human_operator",
+    config_path: Optional[str] = None,
+    before_dir: Any = None,
+    after_dir: Any = None,
+    before_url: Optional[str] = None,
+    after_url: Optional[str] = None,
+    mock_runner: Any = None,
+    github_client: Any = None,
+    adapter: Optional[ChannelAdapter] = None,
+) -> Dict[str, Any]:
+    """Run Playwright (frontend) or API (backend) verification on a ticket and update state/replies."""
+    ticket = get_support_ticket(ticket_id)
+    if not ticket:
+        raise ValueError(f"Ticket '{ticket_id}' not found.")
+    if ticket.get("is_flagged"):
+        raise PermissionError("Flagged security tickets cannot run verification.")
+
+    from backend.verification import verify_ticket_fix
+
+    report = verify_ticket_fix(
+        ticket,
+        config_path=config_path,
+        before_dir=before_dir,
+        after_dir=after_dir,
+        before_url=before_url,
+        after_url=after_url,
+        mock_runner=mock_runner,
+        github_client=github_client,
+    )
+    updated = _apply_verification_result(
+        ticket_id,
+        report,
+        operator_name=operator_name,
+        adapter=adapter,
+    )
+    return {"verification_report": report, "ticket": updated}
+
+
 def trigger_coding_agent_for_ticket(
     ticket_id: str,
     allow_protected_paths: bool = False,
     adapter_name: Optional[str] = None,
+    operator_name: str = "human_operator",
     llm_runner: Any = None,
     github_client: Any = None,
+    run_verification: bool = True,
+    mock_verifier: Any = None,
+    before_dir: Any = None,
+    after_dir: Any = None,
+    before_url: Optional[str] = None,
+    after_url: Optional[str] = None,
+    channel_adapter: Optional[ChannelAdapter] = None,
 ) -> Dict[str, Any]:
-    """Run Phase 3 Coding Agent on an existing Support Desk ticket via human UI request."""
+    """Run Phase 3 Coding Agent and Phase 4 Verification on an existing Support Desk ticket."""
+    ensure_support_channel_columns()
     ticket = get_support_ticket(ticket_id)
     if not ticket:
         raise ValueError(f"Ticket '{ticket_id}' not found.")
     if ticket.get("is_flagged"):
         raise PermissionError("Flagged security tickets cannot run Coding Agent.")
+
+    conn = get_db_connection(readonly=False)
+    try:
+        conn.autocommit = True
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO audit_log (ticket_id, action, performed_by, details) VALUES (%s, 'CODING_AGENT_STARTED', %s, %s);",
+            (ticket_id, operator_name, json.dumps({"allow_protected_paths": bool(allow_protected_paths)})),
+        )
+        cur.close()
+    finally:
+        conn.close()
 
     from backend.coding_agent import get_coding_agent_adapter
 
@@ -700,28 +871,54 @@ def trigger_coding_agent_for_ticket(
         llm_runner=llm_runner,
         github_client=github_client,
     ).to_dict()
+
+    verification_report = None
+    if run_verification and res.get("status") in ("pr_ready", "tests_failing"):
+        refreshed_pre = get_support_ticket(ticket_id) or ticket
+        from backend.verification import verify_ticket_fix
+
+        verification_report = verify_ticket_fix(
+            refreshed_pre,
+            coding_run=res,
+            before_dir=before_dir,
+            after_dir=after_dir,
+            before_url=before_url,
+            after_url=after_url,
+            mock_runner=mock_verifier,
+            github_client=github_client,
+        )
+        _apply_verification_result(
+            ticket_id,
+            verification_report,
+            operator_name=operator_name,
+            adapter=channel_adapter,
+        )
+
     refreshed = get_support_ticket(ticket_id) or ticket
     return {
-        "coding_agent_run": res,
+        "coding_agent_run": refreshed.get("coding_agent_run") or res,
+        "verification_report": verification_report or refreshed.get("verification_report"),
         "ticket": refreshed,
     }
 
 
 # =============================================================================
-# 4. Approve Support Ticket (Resumes LangGraph Checkpoint - Unchanged Gate)
+# 4. Approve Support Ticket (Web UI Operator + CSRF Only)
 # =============================================================================
 def approve_support_ticket(
     ticket_id: str,
     operator_name: str = "human_operator",
     adapter: Optional[ChannelAdapter] = None,
+    github_client: Any = None,
 ) -> Dict[str, Any]:
     """
-    Approves a pending remediation proposal (Web UI human operator only):
-    1. Validates that the ticket is in 'fix_ready' status and has an approval_token
-    2. Resumes the paused support_graph execution via checkpointer
-    3. Runs apply_fix and notify nodes
-    4. Records approval in audit_log and sends concise confirmation to original channel thread
+    Approves a verified `fix_ready` ticket (logged-in Web UI operator only):
+    - For Coding Agent PR tickets: records approval in audit_log, comments acceptance on PR,
+      keeps PR unmerged for human merge in GitHub (unless AUTO_MERGE_ON_APPROVAL is enabled AND all checks pass),
+      and notifies the originating channel thread.
+    - For Phase 2 data_issue tickets: resumes LangGraph apply_fix + notify nodes cleanly.
     """
+    ensure_support_channel_columns()
     ticket = get_support_ticket(ticket_id)
     if not ticket:
         raise ValueError(f"Ticket '{ticket_id}' not found.")
@@ -729,12 +926,16 @@ def approve_support_ticket(
     if ticket.get("is_flagged"):
         raise PermissionError("Flagged security tickets cannot be auto-applied.")
 
-    if ticket.get("status") not in ("fix_ready", "approved"):
+    if ticket.get("status") != "fix_ready":
         raise ValueError(f"Cannot approve ticket in status '{ticket.get('status')}'. Must be 'fix_ready'.")
 
     approval_token = ticket.get("approval_token")
     if not approval_token:
         raise ValueError("Ticket is missing an approval token. Cannot verify safety gate.")
+
+    coding_run = _parse_json_field(ticket.get("coding_agent_run"), {})
+    ver_rep = _parse_json_field(ticket.get("verification_report"), {})
+    ver_line = str(ver_rep.get("one_line_summary") or "Tests & verification passed.")
 
     conn = None
     try:
@@ -747,13 +948,83 @@ def approve_support_ticket(
         """, (
             ticket_id,
             operator_name,
-            json.dumps({"approval_token": approval_token, "timestamp": datetime.now().isoformat()}),
+            json.dumps({
+                "approval_token": approval_token,
+                "approved_by": operator_name,
+                "pr_number": coding_run.get("pr_number"),
+                "timestamp": datetime.now().isoformat(),
+            }),
         ))
         cur.close()
     finally:
         if conn:
             conn.close()
 
+    # Phase 4 Code PR Approval Gate
+    if isinstance(coding_run, dict) and coding_run.get("pr_number"):
+        pr_num = int(coding_run["pr_number"])
+        pr_url = str(coding_run.get("pr_url") or "")
+        from backend.coding_agent.github_client import GitHubPrClient
+        from project_init.config import get_project_config
+
+        cfg = get_project_config(str(ticket.get("target_project") or "fixdesk"))
+        gh = github_client or GitHubPrClient(practice_repo=cfg.github_repo)
+        gh.post_pr_comment(
+            pr_num,
+            f"Approved in FixDesk UI by `{operator_name}`. {ver_line} Ready for human merge.",
+        )
+
+        auto_merge_enabled = bool(
+            cfg.auto_merge_on_approval
+            or os.environ.get("AUTO_MERGE_ON_APPROVAL", "false").strip().lower() == "true"
+        )
+        merged_now = False
+        if auto_merge_enabled and gh.are_all_checks_passing(pr_num):
+            gh.merge_pull_request(pr_num, commit_title=f"fix({ticket_id}): approved PR #{pr_num}")
+            merged_now = True
+
+        next_status = "merged" if merged_now else "approved"
+        reply_msg = (
+            f"Ticket #{ticket_id}: PR #{pr_num} approved by {operator_name} and auto-merged ({pr_url}). Verification: {ver_line}"
+            if merged_now
+            else f"Ticket #{ticket_id}: PR #{pr_num} approved by {operator_name} ({pr_url}). Verification: {ver_line}. Ready for human merge in GitHub."
+        )
+        coding_run["approved_by"] = operator_name
+        coding_run["pr_state"] = "merged" if merged_now else "approved"
+
+        conn = get_db_connection(readonly=False)
+        try:
+            conn.autocommit = True
+            cur = conn.cursor()
+            cur.execute(
+                """
+                UPDATE support_tickets
+                SET status = %s,
+                    approved_by = %s,
+                    approved_at = NOW(),
+                    merged_by = CASE WHEN %s THEN %s ELSE merged_by END,
+                    merged_at = CASE WHEN %s THEN NOW() ELSE merged_at END,
+                    coding_agent_run = %s,
+                    reply_message = %s,
+                    updated_at = NOW()
+                WHERE id = %s;
+                """,
+                (next_status, operator_name, merged_now, operator_name, merged_now, json.dumps(coding_run, default=str), reply_msg, ticket_id),
+            )
+            if merged_now:
+                cur.execute(
+                    "INSERT INTO audit_log (ticket_id, action, performed_by, details) VALUES (%s, 'PR_AUTO_MERGED', %s, %s);",
+                    (ticket_id, operator_name, json.dumps({"pr_number": pr_num})),
+                )
+            cur.close()
+        finally:
+            conn.close()
+
+        updated = get_support_ticket(ticket_id) or ticket
+        _dispatch_channel_reply(updated, reply_msg, adapter=adapter)
+        return updated
+
+    # Legacy Phase 2 Data Fix Approval Path (unchanged HITL resume)
     config = {"configurable": {"thread_id": ticket_id}}
     state_values = support_graph.get_state(config).values
 
@@ -762,13 +1033,7 @@ def approve_support_ticket(
         support_graph.invoke(None, config=config)
     else:
         from backend.agent.support_nodes import apply_fix_node, notify_node
-        proposed_fix = ticket.get("proposed_fix") or {}
-        if isinstance(proposed_fix, str):
-            try:
-                proposed_fix = json.loads(proposed_fix)
-            except Exception:
-                proposed_fix = {}
-
+        proposed_fix = _parse_json_field(ticket.get("proposed_fix"), {})
         resume_state = {
             "ticket_id": ticket_id,
             "client_name": ticket.get("client_name", "Client User"),
@@ -786,18 +1051,30 @@ def approve_support_ticket(
         res_state = apply_fix_node(resume_state)
         notify_node(res_state)
 
+    conn = get_db_connection(readonly=False)
+    try:
+        conn.autocommit = True
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE support_tickets SET approved_by = %s, approved_at = NOW() WHERE id = %s;",
+            (operator_name, ticket_id),
+        )
+        cur.close()
+    finally:
+        conn.close()
+
     updated = get_support_ticket(ticket_id)
     if updated:
         _dispatch_channel_reply(
             updated,
-            f"Ticket #{ticket_id}: Fix approved by operator and applied successfully.",
+            f"Ticket #{ticket_id}: Fix approved by {operator_name} and applied successfully.",
             adapter=adapter,
         )
     return updated
 
 
 # =============================================================================
-# 5. Reject Support Ticket
+# 5. Reject Support Ticket (Rejection Reason Required)
 # =============================================================================
 def reject_support_ticket(
     ticket_id: str,
@@ -806,16 +1083,24 @@ def reject_support_ticket(
     adapter: Optional[ChannelAdapter] = None,
 ) -> Dict[str, Any]:
     """
-    Rejects the proposed remediation, logs to audit_log, and replies on original thread.
+    Rejects the proposed remediation with a required human reason, logs to audit_log,
+    and replies on the originating channel thread.
     """
+    ensure_support_channel_columns()
     ticket = get_support_ticket(ticket_id)
     if not ticket:
         raise ValueError(f"Ticket '{ticket_id}' not found.")
 
-    rejection_note = reason.strip() or "Remediation was reviewed and rejected by an administrator."
+    rejection_note = (reason or "").strip()
+    if not rejection_note:
+        raise ValueError("Rejection reason is required.")
+
+    ver_rep = _parse_json_field(ticket.get("verification_report"), {})
+    ver_line = str(ver_rep.get("one_line_summary") or "")
+    ver_suffix = f" Verification: {ver_line}." if ver_line else ""
     reply = (
-        f"Hello {ticket.get('client_name')}, our operations team reviewed ticket #{ticket_id} "
-        f"and rejected the proposed fix ({rejection_note}). No production changes were made."
+        f"Ticket #{ticket_id}: Rejected by {operator_name} ({rejection_note}).{ver_suffix} "
+        "No changes were merged or applied."
     )
 
     conn = None
@@ -838,7 +1123,7 @@ def reject_support_ticket(
         """, (
             ticket_id,
             operator_name,
-            json.dumps({"reason": rejection_note, "timestamp": datetime.now().isoformat()}),
+            json.dumps({"reason": rejection_note, "rejected_by": operator_name, "timestamp": datetime.now().isoformat()}),
         ))
         cur.close()
     finally:
@@ -847,9 +1132,5 @@ def reject_support_ticket(
 
     updated = get_support_ticket(ticket_id)
     if updated:
-        _dispatch_channel_reply(
-            updated,
-            f"Ticket #{ticket_id}: Proposed fix rejected by operator. ({rejection_note})",
-            adapter=adapter,
-        )
+        _dispatch_channel_reply(updated, reply, adapter=adapter)
     return updated
