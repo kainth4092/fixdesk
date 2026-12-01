@@ -417,6 +417,7 @@ def _verify_backend_ticket(
     tests_passed = True
     venv_bin = str(Path(sys.executable).parent)
     test_env = _sanitized_server_env(after_dir, 0)
+    timeout_secs = max(90, int(os.environ.get("CODING_AGENT_TEST_TIMEOUT", "120") or "120"))
     for raw_cmd in list(cfg.test_commands or ["pytest -q"]):
         argv = shlex.split(raw_cmd)
         if not argv:
@@ -429,10 +430,14 @@ def _verify_backend_ticket(
             candidate = Path(venv_bin) / argv[0]
             if candidate.exists():
                 argv[0] = str(candidate)
-        res = subprocess.run(argv, cwd=str(after_dir), env=test_env, capture_output=True, text=True, timeout=60)
-        test_outputs.append(f"$ {raw_cmd} (exit={res.returncode})\n{dual_redact_secrets(res.stdout + res.stderr)[-1800:]}")
-        if res.returncode != 0:
+        try:
+            res = subprocess.run(argv, cwd=str(after_dir), env=test_env, capture_output=True, text=True, timeout=timeout_secs)
+            test_outputs.append(f"$ {raw_cmd} (exit={res.returncode})\n{dual_redact_secrets(res.stdout + res.stderr)[-1800:]}")
+            if res.returncode != 0:
+                tests_passed = False
+        except subprocess.TimeoutExpired:
             tests_passed = False
+            test_outputs.append(f"$ {raw_cmd} timed out after {timeout_secs}s")
 
     # 2. Before vs after HTTP request checks against isolated test servers on free ports
     check_paths = _guess_api_check_paths(ticket, cfg)
