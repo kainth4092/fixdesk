@@ -248,7 +248,8 @@ class AllowlistedCodingTools:
         using a sanitized test-only environment without .env secrets or production DB URLs.
         """
         commands = list(self.project_cfg.test_commands or ["pytest -q"])
-        venv_bin = str(Path(sys.executable).resolve().parent)
+        # Keep the virtualenv bin directory intact (do not resolve symlinks away from .venv/bin)
+        venv_bin = str(Path(sys.executable).parent)
         base_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
         clean_env: Dict[str, str] = {
             "PATH": f"{venv_bin}{os.pathsep}{base_path}" if venv_bin not in base_path else base_path,
@@ -269,6 +270,10 @@ class AllowlistedCodingTools:
             argv = shlex.split(cmd_str)
             if not argv:
                 continue
+            if argv[0] in ("python", "python3"):
+                argv[0] = sys.executable
+            elif argv[0] == "pytest":
+                argv = [sys.executable, "-m", "pytest", *argv[1:]]
             try:
                 res = subprocess.run(
                     argv,

@@ -32,6 +32,7 @@ frontend/AGENTS.md
 # Logs & databases
 *.log
 data/raw/*.tmp
+data/.budget_state.json
 *.sqlite3
 
 # OS / Editor
