@@ -503,6 +503,11 @@ class ToggleChannelRequest(BaseModel):
     enabled: bool = Field(..., description="Whether the channel background worker should run")
 
 
+class CodingAgentRunRequest(BaseModel):
+    allow_protected_paths: bool = Field(False, description="Explicit human override allowing protected paths")
+    adapter_name: Optional[str] = Field(None, description="Optional coding agent adapter identifier")
+
+
 @app.get("/support/channels", status_code=status.HTTP_200_OK)
 def list_support_channels_endpoint():
     """Returns live connection status, mode, error reason, and last activity per support channel."""
@@ -629,6 +634,33 @@ def reject_support_ticket_endpoint(ticket_id: str, payload: RejectTicketRequest 
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
     except Exception as e:
         logger.error(f"Error rejecting ticket {ticket_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
+@app.post("/support/tickets/{ticket_id}/coding-agent", status_code=status.HTTP_200_OK)
+def run_coding_agent_endpoint(ticket_id: str, payload: CodingAgentRunRequest = None):
+    """Triggers the Phase 3 Coding Agent on a routed code ticket (allowed repository only)."""
+    try:
+        from backend.support.service import trigger_coding_agent_for_ticket
+        allow_prot = payload.allow_protected_paths if payload else False
+        adapter_name = payload.adapter_name if payload else None
+        out = trigger_coding_agent_for_ticket(
+            ticket_id,
+            allow_protected_paths=allow_prot,
+            adapter_name=adapter_name,
+        )
+        run_data = out.get("coding_agent_run") or {}
+        return {
+            "status": run_data.get("status", "SUCCESS"),
+            "coding_agent_run": run_data,
+            "ticket": out.get("ticket"),
+        }
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+    except PermissionError as pe:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(pe))
+    except Exception as e:
+        logger.error(f"Error running coding agent for {ticket_id}: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
 # -----------------------------------------------------------------------------

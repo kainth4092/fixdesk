@@ -64,3 +64,14 @@ Real channel listeners are implemented and ready to start automatically with the
   .venv/bin/python scripts/gcp_inventory.py
   ```
   See [scripts/gcp_setup.md](scripts/gcp_setup.md), [COST_NOTES.md](COST_NOTES.md), and [CLEANUP.md](CLEANUP.md).
+
+---
+
+### 4. Phase 3 Live GitHub PR Verification (`GITHUB_TOKEN` Not Configured in `.env`)
+- **What is blocked**: `GITHUB_TOKEN` is unset in `.env`, so pushing a live `fix/*` branch and creating a real PR on `kainth4092/fixdesk` was verified offline using a local bare git remote + offline local PR recorder + `httpx.MockTransport` instead of live `api.github.com`.
+- **What still works & is verified**: Full Phase 3 LangGraph workflow (`tests/test_coding_agent.py`), isolated git worktree creation & cleanup, clean shared checkout enforcement, path traversal & symlink blocks, protected file blocks, change limits, test-first baseline fail -> pass, 2-retry `"tests failing"` draft PR labeling, daily AI budget stop (`budget.py`), fine-grained token scope validation, secret redaction, prompt-injection defense, and Web UI trace/PR rendering.
+- **`fixdesk` Allowed Repo Setup (What You Must Do to Go Live on GitHub):**
+  1. `projects.yaml` already configures `fixdesk` as your single allowed repo (`is_practice_repo: true`, `allowed_repo: true`, `github_repo: "kainth4092/fixdesk"`).
+  2. In GitHub -> **Settings -> Developer settings -> Personal access tokens -> Fine-grained tokens**, create a token scoped **ONLY to `kainth4092/fixdesk`** with **Contents: Read and write** and **Pull requests: Read and write** (NO Administration permissions).
+  3. Add `GITHUB_TOKEN=<your_token>` and `GITHUB_ALLOWED_REPO=kainth4092/fixdesk` (or `GITHUB_PRACTICE_REPO=kainth4092/fixdesk`) to your laptop `.env`.
+  4. Ensure your local `fixdesk` working tree has **no uncommitted changes** (`git status` clean) before sending a ticket.

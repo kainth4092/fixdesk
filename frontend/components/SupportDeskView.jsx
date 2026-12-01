@@ -29,6 +29,8 @@ export default function SupportDeskView({
   const [isSubmittingMessage, setIsSubmittingMessage] = useState(false);
   const [isApproving, setIsApproving] = useState(false);
   const [isRejecting, setIsRejecting] = useState(false);
+  const [isRunningCodingAgent, setIsRunningCodingAgent] = useState(false);
+  const [codingAgentError, setCodingAgentError] = useState(null);
   const [stampAnimate, setStampAnimate] = useState(false);
   const [newTicketIds, setNewTicketIds] = useState([]);
 
@@ -42,6 +44,7 @@ export default function SupportDeskView({
   const [customEmail, setCustomEmail] = useState("client@company.com");
   const [customChannel, setCustomChannel] = useState("telegram");
   const [customChannelLabel, setCustomChannelLabel] = useState("");
+  const [customTargetProject, setCustomTargetProject] = useState("");
   const [customMessage, setCustomMessage] = useState("");
 
   const knownIdsRef = useRef(new Set());
@@ -300,6 +303,38 @@ export default function SupportDeskView({
     }
   };
 
+  const handleRunCodingAgent = async (ticketId, allowProtectedPaths = false) => {
+    setIsRunningCodingAgent(true);
+    setCodingAgentError(null);
+    try {
+      const res = await fetch(`${API_BASE}/support/tickets/${ticketId}/coding-agent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ allow_protected_paths: Boolean(allowProtectedPaths) }),
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        throw new Error(errJson?.detail || `HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      if (data.ticket) setSelectedTicket(data.ticket);
+      const run = data.coding_agent_run || {};
+      if (run.budget_stopped || run.status === "refused" || run.status === "needs_human") {
+        setCodingAgentError(run.stop_reason || `Coding Agent stopped (${run.status}).`);
+      } else if (run.pr_url) {
+        setNotificationBanner({
+          type: run.status === "tests_failing" ? "error" : "success",
+          text: `Coding Agent finished (${run.status}): PR #${run.pr_number || ""} on ${run.branch_name || ""}`,
+        });
+      }
+      await fetchTickets(true);
+    } catch (err) {
+      setCodingAgentError(err.message || "Coding Agent request failed.");
+    } finally {
+      setIsRunningCodingAgent(false);
+    }
+  };
+
   const pendingCount = tickets.filter(
     (t) => t.status === "fix_ready" && !t.is_flagged
   ).length;
@@ -438,11 +473,17 @@ export default function SupportDeskView({
         ticket={selectedTicket}
         isOpen={isSheetOpen}
         isLoading={isLoadingDetail}
-        onClose={() => setIsSheetOpen(false)}
+        onClose={() => {
+          setIsSheetOpen(false);
+          setCodingAgentError(null);
+        }}
         onApprove={handleApprove}
         onReject={handleReject}
+        onRunCodingAgent={handleRunCodingAgent}
         isApproving={isApproving}
         isRejecting={isRejecting}
+        isRunningCodingAgent={isRunningCodingAgent}
+        codingAgentError={codingAgentError}
         stampAnimate={stampAnimate}
       />
 
@@ -552,6 +593,23 @@ export default function SupportDeskView({
 
               <div>
                 <label
+                  htmlFor="sim-target-project"
+                  className="block font-mono text-[10px] font-bold uppercase tracking-wider text-muted mb-1"
+                >
+                  Target Project (Optional, from projects.yaml)
+                </label>
+                <input
+                  id="sim-target-project"
+                  type="text"
+                  value={customTargetProject}
+                  onChange={(e) => setCustomTargetProject(e.target.value)}
+                  placeholder="fixdesk (allowed repo from projects.yaml)"
+                  className="w-full px-2.5 py-1.5 rounded-xs border border-grid bg-paper text-xs text-ink font-mono focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label
                   htmlFor="sim-message"
                   className="block font-mono text-[10px] font-bold uppercase tracking-wider text-muted mb-1"
                 >
@@ -580,6 +638,7 @@ export default function SupportDeskView({
                       customChannel === "custom"
                         ? (customChannelLabel || "custom").trim().toLowerCase()
                         : customChannel,
+                    target_project: customTargetProject.trim() || undefined,
                     message: customMessage.trim(),
                   })
                 }

@@ -305,3 +305,9 @@ Fixdesk separates laptop application runtime (Next.js, FastAPI, LangGraph, MCP, 
 - **Operational State**: `support_tickets`, `audit_log`, `conversations`, and `messages` remain in local PostgreSQL for zero-cost transactional HITL locking.
 - **Codebase Privacy Guard**: `projects.yaml` defaults `cloud_index_allowed: false` so repositories stay in local `PostgresCodeStore` unless explicitly opted in.
 - **Cost & Security**: ADC-only auth (`backend/cloud/auth.py` blocks service-account JSON key files), BigQuery dry-run byte gating (`BQ_MAX_BYTES_BILLED`), and daily AI request/token budget enforcement (`backend/cloud/budget.py`). See [GCP_MIGRATION_PLAN.md](GCP_MIGRATION_PLAN.md) and [COST_NOTES.md](COST_NOTES.md).
+
+---
+
+## 9. Phase 3 Autonomous Coding Agent (`backend/coding_agent/`)
+
+See [PHASE3_DESIGN.md](PHASE3_DESIGN.md) for the complete LangGraph workflow diagram (`Plan -> Retrieve -> TestFirst -> Edit -> Test (<= 2 retries) -> Commit -> Open PR -> Report`), `MemorySaver` checkpointer, isolated temporary git worktrees (`fix/<ticket-id>-<slug>`), allowlisted toolbelt (zero shell access), protected-file/change-limit policies, fine-grained single-repo `GITHUB_TOKEN` scope verification, and `backend/cloud/budget.py` daily cap enforcement.
