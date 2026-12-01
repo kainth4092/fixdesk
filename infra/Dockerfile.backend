@@ -26,12 +26,16 @@ COPY backend/requirements.txt /app/backend/requirements.txt
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r /app/backend/requirements.txt
 
-# Copy application code
+# Copy application code & SQL schemas
 COPY backend /app/backend
 COPY mcp_server /app/mcp_server
 COPY pipelines /app/pipelines
 COPY project_init /app/project_init
+COPY infra /app/infra
 COPY projects.yaml /app/projects.yaml
+COPY frontend/app /app/frontend/app
+COPY frontend/components /app/frontend/components
+COPY frontend/lib /app/frontend/lib
 COPY docs /app/docs
 COPY data /app/data
 
