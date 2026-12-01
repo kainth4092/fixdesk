@@ -524,3 +524,84 @@ def test_api_coding_agent_endpoint_and_audit_trail(monkeypatch, tmp_path):
     cur.close()
     conn.close()
     assert any(a.startswith("CODING_AGENT_") for a in actions)
+
+
+def test_rerun_picks_suffix_when_remote_branch_exists(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_BUDGET_STATE_PATH", str(tmp_path / "budget.json"))
+    fx = _create_fixture_practice_repo(tmp_path)
+
+    # First run creates and pushes the initial fix/* branch to the bare remote
+    ws1 = create_isolated_workspace(fx["repo_dir"], "tick_rerun", "orders bug", "main")
+    try:
+        (ws1.workspace_dir / "orders.py").write_text("# first attempt\n", encoding="utf-8")
+        _git(ws1.workspace_dir, "add", "-A")
+        _git(ws1.workspace_dir, "commit", "-m", "first attempt")
+        _git(ws1.workspace_dir, "push", "origin", f"{ws1.branch_name}:{ws1.branch_name}")
+        first_branch = ws1.branch_name
+    finally:
+        ws1.cleanup()
+
+    # Re-run on same ticket/summary must choose a non-colliding -r2 branch instead of failing push
+    ws2 = create_isolated_workspace(fx["repo_dir"], "tick_rerun", "orders bug", "main")
+    try:
+        assert ws2.branch_name == f"{first_branch}-r2"
+        assert ws2.branch_name.startswith("fix/")
+    finally:
+        ws2.cleanup()
+
+
+def test_edit_node_receives_files_written_during_test_first(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_BUDGET_STATE_PATH", str(tmp_path / "budget.json"))
+    fx = _create_fixture_practice_repo(tmp_path)
+    pr_store = tmp_path / "local_pr_written.json"
+    gh = GitHubPrClient(token="", practice_repo="owner/practice-orders", offline_store_path=pr_store)
+
+    edit_seen_files = []
+
+    def mock_runner(phase: str, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        if phase == "plan":
+            return {
+                "root_cause": "page=0 bug",
+                "plan_summary": "Add repro test file then fix orders.py",
+                "suspected_files": ["orders.py"],
+            }
+        if phase == "test_first":
+            return {
+                "summary": "Write separate test file with syntax typo to verify edit visibility.",
+                "edits": [
+                    {
+                        "action": "write_file",
+                        "file_path": "test_repro_generated.py",
+                        "content": "def:\n    assert False\n",
+                    }
+                ],
+            }
+        edit_seen_files.extend(list((ctx.get("file_snippets") or {}).keys()))
+        return {
+            "summary": "Fix both generated test file syntax and orders bug.",
+            "commit_message": "fix(orders): validate page >= 1 and fix test syntax",
+            "edits": [
+                {
+                    "action": "write_file",
+                    "file_path": "test_repro_generated.py",
+                    "content": "import pytest\nfrom orders import paginate_orders\n\ndef test_page_zero():\n    with pytest.raises(ValueError):\n        paginate_orders([1, 2], page=0)\n",
+                },
+                {
+                    "action": "apply_patch",
+                    "file_path": "orders.py",
+                    "old_text": "    start = (page - 1) * per_page",
+                    "new_text": "    if page < 1:\n        raise ValueError('page must be >= 1')\n    start = (page - 1) * per_page",
+                },
+            ],
+        }
+
+    res = run_coding_agent_for_ticket(
+        {"id": "tick_written_01", "message": "orders bug on page=0", "classification": "backend_bug", "target_project": "practice-orders"},
+        config_path=fx["cfg_path"],
+        llm_runner=mock_runner,
+        github_client=gh,
+    )
+    assert res["status"] == "pr_ready"
+    assert res["final_test_passed"] is True
+    assert "test_repro_generated.py" in edit_seen_files
+

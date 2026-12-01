@@ -6,6 +6,7 @@ in a temporary directory, refuses dirty shared checkouts, never modifies `main`,
 and removes the temporary workspace after execution.
 """
 
+import base64
 import logging
 import os
 import re
@@ -36,6 +37,52 @@ def build_fix_branch_name(ticket_id: str, summary: str) -> str:
     if branch in PROTECTED_BRANCHES or not branch.startswith("fix/"):
         branch = f"fix/{clean_ticket}-patch"
     return branch
+
+
+def _remote_branch_names(repo_root: Path, prefix: str, github_token: str = "") -> set[str]:
+    """Return remote head branch names under `origin` starting with `prefix` without leaking credentials."""
+    remote_res = _run_git(repo_root, ["remote", "get-url", "origin"], timeout=5)
+    if remote_res.returncode != 0 or not remote_res.stdout.strip():
+        return set()
+
+    remote_url = remote_res.stdout.strip()
+    cmd = ["git"]
+    tok = (github_token or "").strip()
+    if tok and remote_url.startswith("https://github.com/"):
+        basic = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+        cmd.extend(["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"])
+    cmd.extend(["ls-remote", "--heads", "origin", f"{prefix}*"])
+
+    try:
+        res = subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=10)
+        if res.returncode != 0:
+            return set()
+        existing: set[str] = set()
+        for line in res.stdout.splitlines():
+            parts = line.split("\t", 1)
+            if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+                existing.add(parts[1][len("refs/heads/"):].strip())
+        return existing
+    except Exception:
+        return set()
+
+
+def _resolve_unique_fix_branch(
+    repo_root: Path,
+    base_branch_name: str,
+    github_token: str = "",
+) -> str:
+    """Append `-r2`, `-r3`, ... only if `base_branch_name` already exists on `origin`."""
+    prefix = base_branch_name[:58].rstrip("-")
+    remote_heads = _remote_branch_names(repo_root, prefix, github_token=github_token)
+    if base_branch_name not in remote_heads:
+        return base_branch_name
+
+    for idx in range(2, 50):
+        candidate = f"{prefix}-r{idx}"
+        if candidate not in remote_heads:
+            return candidate
+    raise RuntimeError(f"Too many existing retry branches on origin for '{base_branch_name}'.")
 
 
 def _run_git(cwd: Path, args: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
@@ -96,6 +143,7 @@ def create_isolated_workspace(
     summary: str,
     base_branch: str = "main",
     prefer_clone: bool = False,
+    github_token: str = "",
 ) -> IsolatedWorkspace:
     """
     Create an isolated temporary git worktree (or shallow local clone) on `fix/<ticket_id>-<slug>`.
@@ -104,7 +152,8 @@ def create_isolated_workspace(
     repo_root = Path(source_repo).resolve()
     ensure_clean_checkout(repo_root)
 
-    branch_name = build_fix_branch_name(ticket_id, summary)
+    base_fix_branch = build_fix_branch_name(ticket_id, summary)
+    branch_name = _resolve_unique_fix_branch(repo_root, base_fix_branch, github_token=github_token)
     temp_root = Path(tempfile.mkdtemp(prefix=f"fixdesk_{ticket_id}_")).resolve()
 
     if not prefer_clone:

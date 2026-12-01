@@ -184,9 +184,11 @@ def _invoke_structured_llm(
     if phase in ("test_first", "edit"):
         structured = model.with_structured_output(EditPlanResponse)
         goal = (
-            "Write or update ONLY a failing reproduction test that demonstrates the bug."
+            "Write or update ONLY a failing reproduction test that demonstrates the bug. "
+            "Emit syntactically valid, complete test code (e.g. `def test_...():`, never bare `def:`)."
             if phase == "test_first"
-            else "Produce the minimal bugfix edits across non-protected files so the tests pass."
+            else "Produce the minimal bugfix edits across non-protected files so all tests pass. "
+            "Fix any syntax/test issues in generated test files as well as the source bug."
         )
         prompt = (
             f"{system_rules}\n\n"
@@ -385,7 +387,15 @@ def create_coding_agent_graph(
         trace = list(state.get("trace") or [])
         retries = int(state.get("retries") or 0)
         file_snippets = {}
-        for rel_path in list(tools.files_read) + (state.get("suspected_files") or []):
+        candidate_paths = list(
+            dict.fromkeys(
+                list(tools.files_read)
+                + list(getattr(tools, "files_written", []))
+                + (state.get("suspected_files") or [])
+                + (state.get("changed_files") or [])
+            )
+        )
+        for rel_path in candidate_paths:
             try:
                 file_snippets[rel_path] = tools.read_file(rel_path)
             except Exception:
@@ -697,6 +707,7 @@ def run_coding_agent_for_ticket(
             summary=message[:60],
             base_branch=cfg.default_branch or "main",
             prefer_clone=prefer_clone,
+            github_token=gh.token,
         )
         tools = AllowlistedCodingTools(
             ticket_id=ticket_id,
