@@ -8,6 +8,8 @@ import {
   ArrowLeft,
   Plus,
   Search,
+  Lock,
+  LogOut,
 } from "lucide-react";
 
 import Spine from "./Spine";
@@ -21,10 +23,12 @@ import DocumentsView from "./DocumentsView";
 import SupportDeskView from "./SupportDeskView";
 import ProjectsView from "./ProjectsView";
 import AddDataModal from "./AddDataModal";
+import AuthModal from "./AuthModal";
 import CommandPalette from "./CommandPalette";
 import KeyboardHelpModal from "./KeyboardHelpModal";
 import ErrorState from "./ErrorState";
 import { streamAgentChat, startSafeViewTransition } from "../lib/sseStream";
+import { authFetch, setCsrfToken } from "../lib/apiClient";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -91,6 +95,14 @@ export default function WorkbenchApp() {
   const [lastFailedQuery, setLastFailedQuery] = useState(null);
 
   const [isAddDataModalOpen, setIsAddDataModalOpen] = useState(false);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [authState, setAuthState] = useState({
+    loaded: false,
+    configured: true,
+    authenticated: false,
+    username: null,
+    csrfToken: "",
+  });
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isKeyboardHelpOpen, setIsKeyboardHelpOpen] = useState(false);
   const [externalTicketId, setExternalTicketId] = useState(null);
@@ -260,6 +272,40 @@ export default function WorkbenchApp() {
         // ignore
       }
     })();
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/auth/me`, { credentials: "include" });
+        if (!cancelled && res.ok) {
+          const data = await res.json();
+          setCsrfToken(data.csrf_token || "");
+          setAuthState({
+            loaded: true,
+            configured: Boolean(data.configured ?? true),
+            authenticated: Boolean(data.authenticated),
+            username: data.username || null,
+            csrfToken: data.csrf_token || "",
+          });
+        } else if (!cancelled) {
+          setAuthState((prev) => ({ ...prev, loaded: true }));
+        }
+      } catch {
+        if (!cancelled) {
+          setAuthState((prev) => ({ ...prev, loaded: true }));
+        }
+      }
+    })();
+    if (typeof window !== "undefined") {
+      const qs = new URLSearchParams(window.location.search);
+      const qTicket = qs.get("ticket");
+      if (qTicket) {
+        window.requestAnimationFrame(() => {
+          if (!cancelled) {
+            setActiveTab("support-desk");
+            setExternalTicketId(qTicket);
+          }
+        });
+      }
+    }
     (async () => {
       try {
         const res = await fetch(`${API_BASE}/support/tickets`);
@@ -689,13 +735,51 @@ export default function WorkbenchApp() {
 
             <button
               type="button"
-              onClick={() => setIsAddDataModalOpen(true)}
+              onClick={() => {
+                if (!authState.authenticated) {
+                  setIsAuthModalOpen(true);
+                  return;
+                }
+                setIsAddDataModalOpen(true);
+              }}
               aria-label="Add Data"
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xs border border-grid bg-paper text-ink hover:border-ink font-mono text-[11px] font-semibold cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5" strokeWidth={1.6} />
               <span className="hidden sm:inline">Add Data</span>
             </button>
+
+            {authState.authenticated ? (
+              <button
+                type="button"
+                data-testid="operator-logout-btn"
+                onClick={async () => {
+                  await authFetch(`${API_BASE}/auth/logout`, { method: "POST" }).catch(() => null);
+                  setCsrfToken("");
+                  setAuthState((prev) => ({
+                    ...prev,
+                    authenticated: false,
+                    username: null,
+                    csrfToken: "",
+                  }));
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xs border border-sage bg-sage-tint text-sage-ink font-mono text-[11px] font-bold cursor-pointer"
+                title="Sign out operator session"
+              >
+                <span>{authState.username || "admin"}</span>
+                <LogOut className="w-3 h-3" strokeWidth={1.7} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="operator-login-btn"
+                onClick={() => setIsAuthModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xs border border-grid bg-paper text-ink hover:border-ink font-mono text-[11px] font-semibold cursor-pointer"
+              >
+                <Lock className="w-3 h-3 text-seal-ink" strokeWidth={1.7} />
+                <span>Sign In</span>
+              </button>
+            )}
 
             {activeTab === "chat" && (
               <button
@@ -851,6 +935,8 @@ export default function WorkbenchApp() {
               onUpdatePendingCount={setPendingTicketsCount}
               externalTicketId={externalTicketId}
               onClearExternalTicket={() => setExternalTicketId(null)}
+              authState={authState}
+              onOpenLogin={() => setIsAuthModalOpen(true)}
             />
           )}
 
@@ -923,6 +1009,13 @@ export default function WorkbenchApp() {
       )}
 
       {/* Modals & Palettes */}
+      <AuthModal
+        isOpen={isAuthModalOpen}
+        onClose={() => setIsAuthModalOpen(false)}
+        isConfigured={authState.configured}
+        onAuthenticated={(nextAuth) => setAuthState((prev) => ({ ...prev, ...nextAuth, loaded: true }))}
+      />
+
       <AddDataModal
         isOpen={isAddDataModalOpen}
         onClose={() => setIsAddDataModalOpen(false)}

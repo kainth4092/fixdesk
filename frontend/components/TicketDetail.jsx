@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import { X, Copy, Check, ExternalLink, ShieldAlert, FileCode2, MessageSquare, GitBranch, GitPullRequest, Play } from "lucide-react";
+import { X, Copy, Check, ExternalLink, ShieldAlert, FileCode2, MessageSquare, GitBranch, GitPullRequest, Play, Lock, RefreshCw, Eye, CheckCircle2, AlertTriangle } from "lucide-react";
 import Stamp from "./Stamp";
 import SqlBlock from "./SqlBlock";
 import DataTable from "./DataTable";
@@ -74,31 +74,48 @@ export default function TicketDetail({
   onApprove = () => {},
   onReject = () => {},
   onRunCodingAgent = null,
+  onVerifyTicket = null,
+  onSyncPr = null,
+  authState = { authenticated: false, username: null },
+  onOpenLogin = () => {},
   isApproving = false,
   isRejecting = false,
   isRunningCodingAgent = false,
+  isVerifying = false,
+  isSyncingPr = false,
   codingAgentError = null,
+  verificationError = null,
   stampAnimate = false,
 }) {
   const [confirmingApprove, setConfirmingApprove] = useState(false);
   const [showRejectInput, setShowRejectInput] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
   const [copiedFix, setCopiedFix] = useState(false);
+  const [selectedViewport, setSelectedViewport] = useState("all");
+  const [imgErrors, setImgErrors] = useState({});
+  const onCloseRef = React.useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     if (!isOpen) return;
     const onKey = (e) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isOpen, onClose]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
   const isFlagged = Boolean(ticket?.is_flagged || ticket?.status === "flagged");
-  const isPendingApproval = ticket?.status === "fix_ready" && !isFlagged;
-  const isApplied = ticket?.status === "done" || ticket?.status === "approved";
+  const isVerificationFailed = ticket?.status === "verification_failed";
+  const isPendingApproval = ticket?.status === "fix_ready" && !isFlagged && !isVerificationFailed;
+  const isApprovedAwaitingMerge = ticket?.status === "approved";
+  const isMerged = ticket?.status === "merged";
+  const isClosed = ticket?.status === "closed";
+  const isApplied = ticket?.status === "done";
   const isRejected = ticket?.status === "rejected";
 
   const clientName =
@@ -167,8 +184,16 @@ export default function TicketDetail({
 
   const stampVariant = isFlagged
     ? "flagged"
+    : isMerged
+    ? "merged"
+    : isApprovedAwaitingMerge
+    ? "approved"
     : isApplied
     ? "applied"
+    : isVerificationFailed
+    ? "verification_failed"
+    : isClosed
+    ? "closed"
     : isRejected
     ? "rejected"
     : isPendingApproval
@@ -188,6 +213,23 @@ export default function TicketDetail({
     ticket?.coding_agent_run && typeof ticket.coding_agent_run === "object"
       ? ticket.coding_agent_run
       : null;
+  const verificationReport =
+    ticket?.verification_report &&
+    typeof ticket.verification_report === "object" &&
+    Object.keys(ticket.verification_report).length > 0
+      ? ticket.verification_report
+      : codingAgentRun?.verification && typeof codingAgentRun.verification === "object"
+      ? codingAgentRun.verification
+      : null;
+  const verificationScreenshots = Array.isArray(verificationReport?.screenshots)
+    ? verificationReport.screenshots.filter(
+        (s) => selectedViewport === "all" || String(s.viewport) === String(selectedViewport)
+      )
+    : [];
+  const apiChecks = Array.isArray(verificationReport?.api_checks) ? verificationReport.api_checks : [];
+  const axeViolations = Array.isArray(verificationReport?.axe_violations) ? verificationReport.axe_violations : [];
+  const consoleErrors = Array.isArray(verificationReport?.console_errors) ? verificationReport.console_errors : [];
+  const failedRequests = Array.isArray(verificationReport?.failed_requests) ? verificationReport.failed_requests : [];
   const hasCodingRun = Boolean(
     codingAgentRun &&
       (codingAgentRun.status || codingAgentRun.branch_name || codingAgentRun.stop_reason || codingAgentRun.pr_url)
@@ -459,6 +501,17 @@ export default function TicketDetail({
                           </span>
                         )
                       )}
+                      {codingAgentRun.pr_number && onSyncPr && !isMerged && !isClosed && !isRejected && (
+                        <button
+                          type="button"
+                          onClick={() => onSyncPr(ticket.id)}
+                          disabled={isSyncingPr}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-xs border border-grid bg-paper text-ink hover:border-ink font-mono text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${isSyncingPr ? "animate-spin" : ""}`} strokeWidth={1.6} />
+                          <span>{isSyncingPr ? "Syncing..." : "Sync PR Status"}</span>
+                        </button>
+                      )}
                     </div>
 
                     {Array.isArray(codingAgentRun.files_read) && codingAgentRun.files_read.length > 0 && (
@@ -528,6 +581,222 @@ export default function TicketDetail({
                                 {ev.timestamp ? formatClockTime(ev.timestamp) : ""}
                               </span>
                             </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Phase 4: Playwright Visual + Accessibility & API Verification Evidence */}
+            {(canRunCodingAgent || verificationReport || verificationError || isVerifying) && (
+              <section className="p-3.5 rounded-xs border border-grid bg-raised space-y-3" data-testid="verification-section">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-grid">
+                  <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-bold uppercase tracking-wider text-muted">
+                    <Eye className="w-3.5 h-3.5 text-ink" strokeWidth={1.6} />
+                    <span>Verification Evidence (Playwright &amp; API)</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {verificationReport && (
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-xs border font-mono text-[10px] font-bold uppercase ${
+                          verificationReport.passed
+                            ? "border-sage bg-sage-tint text-sage-ink"
+                            : "border-seal bg-seal-tint text-seal-ink"
+                        }`}
+                      >
+                        {verificationReport.passed ? (
+                          <CheckCircle2 className="w-3 h-3" strokeWidth={1.8} />
+                        ) : (
+                          <AlertTriangle className="w-3 h-3" strokeWidth={1.8} />
+                        )}
+                        <span>{verificationReport.passed ? "VERIFIED PASS" : "VERIFICATION FAILED"}</span>
+                      </span>
+                    )}
+                    {canRunCodingAgent && onVerifyTicket && (
+                      <button
+                        type="button"
+                        disabled={isVerifying}
+                        onClick={() => onVerifyTicket(ticket.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xs border border-grid bg-paper text-ink hover:border-ink font-mono text-[10px] font-bold uppercase cursor-pointer disabled:opacity-45"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isVerifying ? "animate-spin" : ""}`} strokeWidth={1.7} />
+                        <span>{isVerifying ? "Verifying..." : verificationReport ? "Re-verify Fix" : "Run Verification"}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {isVerifying && (
+                  <div className="p-2.5 rounded-xs border border-grid bg-paper font-mono text-xs text-muted">
+                    Launching isolated verification servers and running Playwright / API checks...
+                  </div>
+                )}
+
+                {verificationError && (
+                  <div role="alert" className="p-2.5 rounded-xs border border-seal bg-seal-tint font-mono text-[11px] text-seal-ink">
+                    {verificationError}
+                  </div>
+                )}
+
+                {!verificationReport && !isVerifying && !verificationError && (
+                  <p className="font-mono text-[11px] text-muted m-0">
+                    No verification evidence yet. Run Coding Agent or Verification to capture screenshots &amp; API checks.
+                  </p>
+                )}
+
+                {verificationReport && (
+                  <div className="space-y-3">
+                    <div className="p-2.5 rounded-xs border border-grid bg-paper font-mono text-[11px] text-ink">
+                      {verificationReport.one_line_summary}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px]">
+                      <span
+                        className={`px-2 py-0.5 rounded-xs border ${
+                          axeViolations.length === 0
+                            ? "border-sage bg-sage-tint text-sage-ink"
+                            : "border-seal bg-seal-tint text-seal-ink font-bold"
+                        }`}
+                      >
+                        Axe A11y Violations: {axeViolations.length}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-xs border ${
+                          consoleErrors.length === 0
+                            ? "border-sage bg-sage-tint text-sage-ink"
+                            : "border-seal bg-seal-tint text-seal-ink font-bold"
+                        }`}
+                      >
+                        Console Errors: {consoleErrors.length}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-xs border ${
+                          failedRequests.length === 0
+                            ? "border-sage bg-sage-tint text-sage-ink"
+                            : "border-seal bg-seal-tint text-seal-ink font-bold"
+                        }`}
+                      >
+                        Failed Requests: {failedRequests.length}
+                      </span>
+                    </div>
+
+                    {Array.isArray(verificationReport.screenshots) && verificationReport.screenshots.length > 0 && (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono text-[10px] font-bold uppercase text-muted">
+                            Before vs After Screenshots
+                          </span>
+                          <div className="flex items-center gap-1 font-mono text-[10px]">
+                            {["all", "390", "1440"].map((vp) => (
+                              <button
+                                key={vp}
+                                type="button"
+                                onClick={() => setSelectedViewport(vp)}
+                                className={`px-2 py-0.5 rounded-xs border cursor-pointer ${
+                                  selectedViewport === vp
+                                    ? "border-ink bg-highlighter text-highlighter-ink font-bold"
+                                    : "border-grid bg-paper text-muted"
+                                }`}
+                              >
+                                {vp === "all" ? "All" : `${vp}px`}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="space-y-2.5">
+                          {verificationScreenshots.map((shot, idx) => (
+                            <div key={idx} className="p-2.5 rounded-xs border border-grid bg-paper space-y-2">
+                              <div className="font-mono text-[10.5px] font-bold text-ink">
+                                Page: {shot.page} · Viewport: {shot.viewport}px
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                <div className="space-y-1">
+                                  <div className="font-mono text-[10px] uppercase text-muted">Before (Base Branch)</div>
+                                  {shot.before_file && !imgErrors[shot.before_file] ? (
+                                    /* eslint-disable-next-line @next/next/no-img-element */
+                                    <img
+                                      src={`/api/evidence/${encodeURIComponent(ticket.id)}/${encodeURIComponent(shot.before_file)}`}
+                                      alt={`Before screenshot ${shot.page} at ${shot.viewport}px`}
+                                      onError={() => setImgErrors((p) => ({ ...p, [shot.before_file]: true }))}
+                                      className="w-full rounded-xs border border-grid bg-sunken object-contain max-h-60"
+                                    />
+                                  ) : (
+                                    <div className="p-4 text-center rounded-xs border border-grid bg-sunken font-mono text-[10px] text-muted">
+                                      No before screenshot
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="space-y-1">
+                                  <div className="font-mono text-[10px] uppercase text-sage-ink font-bold">After (Fix Branch)</div>
+                                  {shot.after_file && !imgErrors[shot.after_file] ? (
+                                    /* eslint-disable-next-line @next/next/no-img-element */
+                                    <img
+                                      src={`/api/evidence/${encodeURIComponent(ticket.id)}/${encodeURIComponent(shot.after_file)}`}
+                                      alt={`After screenshot ${shot.page} at ${shot.viewport}px`}
+                                      onError={() => setImgErrors((p) => ({ ...p, [shot.after_file]: true }))}
+                                      className="w-full rounded-xs border border-grid bg-sunken object-contain max-h-60"
+                                    />
+                                  ) : (
+                                    <div className="p-4 text-center rounded-xs border border-grid bg-sunken font-mono text-[10px] text-muted">
+                                      After screenshot unavailable
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {apiChecks.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="font-mono text-[10px] font-bold uppercase text-muted">
+                          Backend Before / After Request Checks
+                        </div>
+                        <div className="border border-grid rounded-xs bg-paper divide-y divide-grid font-mono text-[10.5px]">
+                          {apiChecks.map((chk, idx) => (
+                            <div key={idx} className="px-2.5 py-1.5 flex items-center justify-between gap-2">
+                              <span className="font-bold text-ink truncate">{chk.path}</span>
+                              <span className="text-muted tabular-mono shrink-0">
+                                before: {chk.before_status ?? "—"} {"->"} after: {chk.after_status ?? "—"}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {axeViolations.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="font-mono text-[10px] font-bold uppercase text-seal-ink">
+                          Accessibility Violations ({axeViolations.length})
+                        </div>
+                        <div className="border border-seal rounded-xs bg-seal-tint divide-y divide-grid font-mono text-[10.5px]">
+                          {axeViolations.map((v, idx) => (
+                            <div key={idx} className="px-2.5 py-1.5 text-seal-ink">
+                              <strong>[{v.impact || "issue"}] {v.id}</strong>: {v.description} ({v.page} @ {v.viewport}px)
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {(consoleErrors.length > 0 || failedRequests.length > 0) && (
+                      <div className="space-y-1">
+                        <div className="font-mono text-[10px] font-bold uppercase text-seal-ink">
+                          Console &amp; Network Errors
+                        </div>
+                        <div className="border border-seal rounded-xs bg-seal-tint p-2.5 font-mono text-[10.5px] text-seal-ink space-y-1 max-h-40 overflow-y-auto">
+                          {consoleErrors.map((ce, idx) => (
+                            <div key={`ce-${idx}`}>[console {ce.viewport}px] {ce.text}</div>
+                          ))}
+                          {failedRequests.map((fr, idx) => (
+                            <div key={`fr-${idx}`}>[net {fr.status || fr.error}] {fr.url || fr.page}</div>
                           ))}
                         </div>
                       </div>
@@ -695,7 +964,7 @@ export default function TicketDetail({
 
             {/* 6. Deliberate Human-in-the-Loop Approval Gate */}
             {isPendingApproval && (
-              <section className="p-4 rounded-xs border-[1.5px] border-seal bg-raised paper-stack space-y-3">
+              <section className="p-4 rounded-xs border-[1.5px] border-seal bg-raised paper-stack space-y-3" data-testid="hitl-approval-gate">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-mono text-xs font-bold uppercase tracking-wider text-seal-ink">
                     Human Approval Required
@@ -706,10 +975,27 @@ export default function TicketDetail({
                 </div>
 
                 <p className="text-xs text-muted leading-relaxed">
-                  Verified on an isolated sandbox without modifying production tables. Review the diff and before/after table above before approving.
+                  {codingAgentRun?.pr_number
+                    ? "Verified PR ready. Review the diff, tests, and verification evidence above. Approving marks the PR ready for human merge on GitHub and notifies the channel."
+                    : "Verified on an isolated sandbox without modifying production tables. Review the diff and before/after table above before approving."}
                 </p>
 
-                {!confirmingApprove ? (
+                {!authState?.authenticated ? (
+                  <div className="p-3 rounded-xs border border-amber bg-amber-tint flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-xs text-amber-ink font-semibold">
+                      Sign in as operator to approve or reject this ticket. Channels and agents cannot approve.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onOpenLogin}
+                      data-testid="gate-signin-btn"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xs border border-ink bg-ink text-paper font-mono text-xs font-bold cursor-pointer"
+                    >
+                      <Lock className="w-3.5 h-3.5" strokeWidth={1.7} />
+                      <span>Sign In to Review</span>
+                    </button>
+                  </div>
+                ) : !confirmingApprove ? (
                   <div className="flex flex-wrap items-center gap-2.5">
                     <button
                       type="button"
@@ -717,7 +1003,7 @@ export default function TicketDetail({
                       disabled={isApproving}
                       className="px-4 py-2 rounded-xs border border-seal bg-seal text-seal-on font-mono text-xs font-bold uppercase tracking-wider hover:opacity-90 cursor-pointer disabled:opacity-50"
                     >
-                      Approve &amp; Apply Fix
+                      {codingAgentRun?.pr_number ? "Approve PR for Merge" : "Approve & Apply Fix"}
                     </button>
                     <button
                       type="button"
@@ -730,7 +1016,9 @@ export default function TicketDetail({
                 ) : (
                   <div className="p-3 rounded-xs border border-seal bg-seal-tint space-y-2.5">
                     <div className="font-mono text-xs font-bold text-seal-ink">
-                      Confirm production commit? This applies the verified remediation and notifies the sender.
+                      {codingAgentRun?.pr_number
+                        ? `Confirm approval as ${authState.username || "operator"}? Marks PR #${codingAgentRun.pr_number} accepted for human merge and replies on the channel thread.`
+                        : "Confirm production commit? This applies the verified remediation and notifies the sender."}
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <button
@@ -739,7 +1027,7 @@ export default function TicketDetail({
                         disabled={isApproving}
                         className="px-3.5 py-1.5 rounded-xs border border-seal bg-seal text-seal-on font-mono text-xs font-bold uppercase tracking-wider cursor-pointer disabled:opacity-50"
                       >
-                        {isApproving ? "Applying..." : "Confirm Apply"}
+                        {isApproving ? "Approving..." : codingAgentRun?.pr_number ? "Confirm Approve" : "Confirm Apply"}
                       </button>
                       <button
                         type="button"
@@ -753,49 +1041,86 @@ export default function TicketDetail({
                   </div>
                 )}
 
-                {showRejectInput && (
-                  <div className="pt-2 border-t border-grid flex flex-col sm:flex-row gap-2">
-                    <label htmlFor="reject-reason-input" className="sr-only">
-                      Rejection reason
-                    </label>
-                    <input
-                      id="reject-reason-input"
-                      type="text"
-                      value={rejectReason}
-                      onChange={(e) => setRejectReason(e.target.value)}
-                      placeholder="Optional rejection note..."
-                      className="flex-1 px-2.5 py-1.5 rounded-xs border border-grid bg-paper text-xs text-ink font-mono focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => onReject(ticket.id, rejectReason)}
-                      disabled={isRejecting}
-                      className="px-3 py-1.5 rounded-xs border border-seal bg-seal text-seal-on font-mono text-xs font-bold cursor-pointer disabled:opacity-50 shrink-0"
-                    >
-                      {isRejecting ? "Rejecting..." : "Confirm Reject"}
-                    </button>
+                {authState?.authenticated && showRejectInput && (
+                  <div className="pt-2 border-t border-grid space-y-1.5">
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <label htmlFor="reject-reason-input" className="sr-only">
+                        Rejection reason (required)
+                      </label>
+                      <input
+                        id="reject-reason-input"
+                        type="text"
+                        required
+                        value={rejectReason}
+                        onChange={(e) => setRejectReason(e.target.value)}
+                        placeholder="Required rejection reason..."
+                        className="flex-1 px-2.5 py-1.5 rounded-xs border border-grid bg-paper text-xs text-ink font-mono focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => onReject(ticket.id, rejectReason)}
+                        disabled={isRejecting || !rejectReason.trim()}
+                        className="px-3 py-1.5 rounded-xs border border-seal bg-seal text-seal-on font-mono text-xs font-bold cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        {isRejecting ? "Rejecting..." : "Confirm Reject"}
+                      </button>
+                    </div>
+                    {!rejectReason.trim() && (
+                      <div className="font-mono text-[10px] text-seal-ink">
+                        A clear rejection reason is required before rejecting.
+                      </div>
+                    )}
                   </div>
                 )}
               </section>
             )}
 
-            {/* Applied / Rejected Outcome Seal */}
-            {(isApplied || isRejected) && (
+            {isVerificationFailed && (
+              <section role="alert" className="p-3.5 rounded-xs border border-seal bg-seal-tint space-y-1">
+                <div className="font-mono text-xs font-bold uppercase text-seal-ink">
+                  Verification Failed — Held From Approval
+                </div>
+                <p className="text-xs text-ink m-0 leading-relaxed">
+                  {verificationReport?.one_line_summary || "Verification checks failed. Inspect evidence above and re-run Coding Agent or Verification."}
+                </p>
+              </section>
+            )}
+
+            {/* Applied / Approved / Merged / Closed / Rejected Outcome Seal */}
+            {(isApplied || isApprovedAwaitingMerge || isMerged || isClosed || isRejected) && (
               <section className="p-3.5 rounded-xs border border-grid bg-raised flex items-center justify-between gap-3">
                 <div className="space-y-0.5">
                   <div className="font-mono text-xs font-bold text-ink">
-                    {isApplied
+                    {isMerged
+                      ? `Merged on GitHub${ticket.merged_by ? ` by ${ticket.merged_by}` : ""}`
+                      : isApprovedAwaitingMerge
+                      ? `Approved by ${ticket.approved_by || "operator"} — Awaiting Human Merge in GitHub`
+                      : isApplied
                       ? "Remediation Applied & Sender Notified"
+                      : isClosed
+                      ? "PR Closed in GitHub Without Merging"
                       : "Remediation Rejected by Operator"}
                   </div>
                   <div className="font-mono text-[11px] text-muted">
-                    {isApplied
+                    {isMerged
+                      ? "Channel thread notified of merged fix."
+                      : isApprovedAwaitingMerge
+                      ? "Merge PR manually in GitHub; FixDesk polls GitHub automatically to confirm merge."
+                      : isApplied
                       ? "Audit trail recorded; production synchronized."
-                      : "No production changes applied."}
+                      : "No changes merged."}
                   </div>
                 </div>
                 <Stamp
-                  variant={isApplied ? "approved" : "rejected"}
+                  variant={
+                    isMerged
+                      ? "merged"
+                      : isApprovedAwaitingMerge || isApplied
+                      ? "approved"
+                      : isClosed
+                      ? "closed"
+                      : "rejected"
+                  }
                   shape="circle"
                   size="md"
                   animate={stampAnimate}

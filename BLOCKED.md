@@ -75,3 +75,12 @@ Real channel listeners are implemented and ready to start automatically with the
   2. In GitHub -> **Settings -> Developer settings -> Personal access tokens -> Fine-grained tokens**, create a token scoped **ONLY to `kainth4092/fixdesk`** with **Contents: Read and write** and **Pull requests: Read and write** (NO Administration permissions).
   3. Add `GITHUB_TOKEN=<your_token>` and `GITHUB_ALLOWED_REPO=kainth4092/fixdesk` (or `GITHUB_PRACTICE_REPO=kainth4092/fixdesk`) to your laptop `.env`.
   4. Ensure your local `fixdesk` working tree has **no uncommitted changes** (`git status` clean) before sending a ticket.
+
+---
+
+### 5. Phase 4 Operator Password & Optional EC2 Webhook Secret
+- **Local Operator Login (`ADMIN_PASSWORD_HASH`, `SESSION_SECRET`)**: Auth hashing, cookies, CSRF, rate limiting, Playwright/API verification, PR polling, and optional webhooks are 100% implemented and verified offline (`tests/test_phase4_hitl.py` & `frontend/tests/phase4_hitl.spec.mjs`). Before logging into the Web UI locally (or on EC2), run once to set your password cleanly in `.env`:
+  ```bash
+  .venv/bin/python3 -m backend.auth --set-password --username admin
+  ```
+- **Optional Inbound GitHub Webhook (`GITHUB_WEBHOOK_SECRET`)**: Your laptop has no public inbound URL, so PR merge/close detection runs cleanly via 60s outbound GitHub API polling (`PR_POLL_INTERVAL_SECONDS=60`). `/webhooks/github` remains intentionally disabled (`503`) unless you configure `GITHUB_WEBHOOK_SECRET` in an environment with a public HTTPS URL (such as EC2 behind TLS).

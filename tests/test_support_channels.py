@@ -378,7 +378,7 @@ def test_approval_cannot_be_triggered_from_channel_message(monkeypatch):
 # =============================================================================
 # 6. ChannelManager, API Endpoints & Policy Doc Filter Tests
 # =============================================================================
-def test_channel_manager_skips_unconfigured_and_api_endpoints(monkeypatch):
+def test_channel_manager_skips_unconfigured_and_api_endpoints(monkeypatch, operator_auth):
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("IMAP_HOST", raising=False)
     monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
@@ -391,15 +391,16 @@ def test_channel_manager_skips_unconfigured_and_api_endpoints(monkeypatch):
     assert statuses["slack"]["status"] == "not_configured"
     assert statuses["teams"]["status"] == "not_configured"
 
-    # API GET /support/channels & POST toggle
+    # API GET /support/channels & POST toggle (requires authenticated operator + CSRF)
+    csrf_headers = operator_auth(client)
     res = client.get("/support/channels")
     assert res.status_code == 200
     assert len(res.json()["channels"]) == 4
 
-    toggle_res = client.post("/support/channels/telegram/toggle", json={"enabled": False})
+    toggle_res = client.post("/support/channels/telegram/toggle", json={"enabled": False}, headers=csrf_headers)
     assert toggle_res.status_code == 200
     assert toggle_res.json()["channel"]["enabled"] is False
-    client.post("/support/channels/telegram/toggle", json={"enabled": True})
+    client.post("/support/channels/telegram/toggle", json={"enabled": True}, headers=csrf_headers)
 
 
 def test_setup_docs_excluded_from_rag_ingestion():

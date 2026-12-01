@@ -13,11 +13,20 @@ const BOARD_COLUMNS = [
   },
   { id: "investigating", label: "Investigating", match: (t) => t.status === "investigating" },
   { id: "fix_ready", label: "Fix ready", match: (t) => t.status === "fix_ready" && !t.is_flagged },
-  { id: "applied", label: "Applied", match: (t) => t.status === "done" || t.status === "approved" },
+  {
+    id: "applied",
+    label: "Approved / Merged",
+    match: (t) => t.status === "done" || t.status === "approved" || t.status === "merged",
+  },
   {
     id: "rejected",
-    label: "Rejected",
-    match: (t) => t.status === "rejected" || t.status === "flagged" || Boolean(t.is_flagged),
+    label: "Rejected / Failed",
+    match: (t) =>
+      t.status === "rejected" ||
+      t.status === "flagged" ||
+      t.status === "verification_failed" ||
+      t.status === "closed" ||
+      Boolean(t.is_flagged),
   },
 ];
 

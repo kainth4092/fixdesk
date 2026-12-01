@@ -487,9 +487,10 @@ def test_budget_cap_stops_ticket_cleanly_and_records_audit(tmp_path, monkeypatch
     assert isinstance(adapter, CodingAgentAdapter)
 
 
-def test_api_coding_agent_endpoint_and_audit_trail(monkeypatch, tmp_path):
+def test_api_coding_agent_endpoint_and_audit_trail(monkeypatch, tmp_path, operator_auth):
     monkeypatch.setenv("AI_BUDGET_STATE_PATH", str(tmp_path / "budget.json"))
     ensure_support_channel_columns(force=True)
+    csrf_headers = operator_auth(client)
     # Triggering endpoint against an unregistered project name refuses safely & records audit
     ticket = submit_support_message(
         message="the /orders API returns 500 when page=0",
@@ -508,7 +509,11 @@ def test_api_coding_agent_endpoint_and_audit_trail(monkeypatch, tmp_path):
     cur.close()
     conn.close()
 
-    resp = client.post(f"/support/tickets/{ticket['id']}/coding-agent", json={"allow_protected_paths": False})
+    resp = client.post(
+        f"/support/tickets/{ticket['id']}/coding-agent",
+        json={"allow_protected_paths": False},
+        headers=csrf_headers,
+    )
     assert resp.status_code == 200
     body = resp.json()
     assert body["coding_agent_run"]["status"] == "refused"

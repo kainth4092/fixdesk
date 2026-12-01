@@ -16,8 +16,9 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field
-from fastapi import FastAPI, HTTPException, status, UploadFile, File, Depends
+from fastapi import FastAPI, HTTPException, Request, Response, status, UploadFile, File, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from dotenv import load_dotenv
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -26,6 +27,20 @@ from psycopg2.extras import RealDictCursor
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from backend.agent.graph import agent_graph
+from backend.auth import (
+    LoginRateLimitError,
+    OperatorSession,
+    authenticate_and_issue_cookie,
+    clear_session_cookie,
+    get_auth_config,
+    get_optional_operator,
+    require_operator_csrf,
+)
+from backend.coding_agent.pr_poller import (
+    handle_github_webhook_payload,
+    poll_open_prs_once,
+    pr_poller_worker,
+)
 from backend.rag.retrieval import list_indexed_sources, get_db_connection
 from backend.support.channel_manager import channel_manager
 from mcp_server.tools import get_data_quality_report
@@ -38,13 +53,21 @@ logger = logging.getLogger("FastAPIServer")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Starts background support channel workers when backend launches and stops them on exit."""
+    """Starts background channel workers and PR poller when backend launches."""
     if not os.environ.get("PYTEST_CURRENT_TEST"):
         try:
             channel_manager.start_all()
         except Exception as e:
             logger.warning(f"Channel manager startup error: {e}")
+        try:
+            pr_poller_worker.start()
+        except Exception as e:
+            logger.warning(f"PR poller startup error: {e}")
     yield
+    try:
+        pr_poller_worker.stop()
+    except Exception:
+        pass
     try:
         channel_manager.stop_all()
     except Exception:
@@ -58,9 +81,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS configuration
+# CORS configuration (explicit origins required when allow_credentials=True)
 allowed_origins_env = os.environ.get("ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
-origins = [o.strip() for o in allowed_origins_env.split(",") if o.strip()] + ["*"]
+origins = [o.strip() for o in allowed_origins_env.split(",") if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,
@@ -474,6 +497,60 @@ def get_sample_questions_endpoint():
         return {"status": "ERROR", "error": str(e), "starters": []}
 
 # ------------------------------------------------------------------------------
+# Single-User Operator Authentication Endpoints
+# ------------------------------------------------------------------------------
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1)
+    password: str = Field(..., min_length=1)
+
+
+@app.get("/auth/me", status_code=status.HTTP_200_OK)
+def get_auth_me_endpoint(request: Request):
+    """Return current session authentication state & CSRF token (read-only)."""
+    cfg = get_auth_config()
+    session = get_optional_operator(request)
+    return {
+        "authenticated": session is not None,
+        "username": session.username if session else None,
+        "csrf_token": session.csrf_token if session else None,
+        "configured": cfg["configured"],
+    }
+
+
+@app.post("/auth/login", status_code=status.HTTP_200_OK)
+def login_endpoint(payload: LoginRequest, request: Request, response: Response):
+    """Authenticate single operator against .env password hash with rate limiting & httpOnly cookie."""
+    try:
+        session = authenticate_and_issue_cookie(
+            request,
+            response,
+            username=payload.username,
+            password=payload.password,
+        )
+        return {
+            "status": "SUCCESS",
+            "authenticated": True,
+            "username": session.username,
+            "csrf_token": session.csrf_token,
+        }
+    except LoginRateLimitError as rle:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(rle),
+        )
+
+
+@app.post("/auth/logout", status_code=status.HTTP_200_OK)
+def logout_endpoint(request: Request, response: Response):
+    """Clear operator session cookie cleanly (enforces CSRF when already signed in)."""
+    session = get_optional_operator(request)
+    if session is not None:
+        require_operator_csrf(request)
+    clear_session_cookie(request, response)
+    return {"status": "SUCCESS", "authenticated": False}
+
+
+# ------------------------------------------------------------------------------
 # Support Desk Endpoints (Human-in-the-Loop Remediation)
 # ------------------------------------------------------------------------------
 class SupportMessageRequest(BaseModel):
@@ -485,6 +562,7 @@ class SupportMessageRequest(BaseModel):
     channel: Optional[str] = Field("webhook", description="Channel origin (telegram, slack, email, teams, simulated, webhook, or custom label)")
     target_project: Optional[str] = Field(None, description="Optional target codebase slug from projects.yaml")
     thread_id: Optional[str] = Field(None, description="Optional thread identifier to group follow-ups")
+    action: Optional[str] = Field(None, description="Optional directive field (channels cannot approve/reject)")
 
     def get_client_name(self) -> str:
         return self.client_name or self.sender or "Client User"
@@ -493,11 +571,11 @@ class SupportMessageRequest(BaseModel):
         return self.client_email or self.sender_email or "client@example.com"
 
 class ApproveTicketRequest(BaseModel):
-    operator_name: Optional[str] = Field("human_operator", description="Name of approving administrator")
+    operator_name: Optional[str] = Field("human_operator", description="Ignored in favor of authenticated operator")
 
 class RejectTicketRequest(BaseModel):
-    reason: Optional[str] = Field("Remediation proposal rejected by administrator.", description="Reason for rejection")
-    operator_name: Optional[str] = Field("human_operator", description="Name of rejecting administrator")
+    reason: str = Field(..., min_length=1, description="Mandatory reason for rejection")
+    operator_name: Optional[str] = Field("human_operator", description="Ignored in favor of authenticated operator")
 
 class ToggleChannelRequest(BaseModel):
     enabled: bool = Field(..., description="Whether the channel background worker should run")
@@ -518,12 +596,17 @@ def list_support_channels_endpoint():
 
 
 @app.post("/support/channels/{channel_id}/toggle", status_code=status.HTTP_200_OK)
-def toggle_support_channel_endpoint(channel_id: str, payload: ToggleChannelRequest):
-    """Enables or pauses a specific Support Desk channel worker."""
+def toggle_support_channel_endpoint(
+    channel_id: str,
+    payload: ToggleChannelRequest,
+    operator: OperatorSession = Depends(require_operator_csrf),
+):
+    """Enables or pauses a specific Support Desk channel worker (authenticated operator + CSRF only)."""
     try:
         updated = channel_manager.toggle_channel(channel_id, payload.enabled)
         return {
             "status": "SUCCESS",
+            "operator": operator.username,
             "channel": updated,
             "channels": channel_manager.get_all_statuses(),
         }
@@ -535,9 +618,13 @@ def toggle_support_channel_endpoint(channel_id: str, payload: ToggleChannelReque
 def create_support_message_endpoint(payload: SupportMessageRequest):
     """
     Receives an incoming client message from UI Simulator or HTTP Webhook.
-    Triggers the unified Support Desk ingestion + autonomous agent graph:
-    Classify -> Investigate -> Propose_Fix -> Test_Fix -> Await_Approval.
+    Never allows channels or webhooks to approve/reject/merge tickets.
     """
+    if payload.action and payload.action.strip().lower() in ("approve", "reject", "merge"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Channels and webhooks cannot approve, reject, or merge tickets. Use the authenticated FixDesk Web UI.",
+        )
     try:
         from backend.support.service import (
             ChannelPermissionError,
@@ -579,12 +666,17 @@ def list_support_tickets_endpoint():
 
 @app.get("/support/tickets/{ticket_id}", status_code=status.HTTP_200_OK)
 def get_support_ticket_endpoint(ticket_id: str):
-    """Retrieves full support ticket details, execution trace, sandbox diff, and audit trail."""
+    """Retrieves full support ticket details, execution trace, verification report, and audit trail."""
     try:
         from backend.support.service import get_support_ticket
+        from backend.verification.storage import load_verification_report
+
         ticket = get_support_ticket(ticket_id)
         if not ticket:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Ticket '{ticket_id}' not found.")
+        disk_report = load_verification_report(ticket_id)
+        if disk_report and not ticket.get("verification_report"):
+            ticket["verification_report"] = disk_report
         return ticket
     except HTTPException:
         raise
@@ -592,19 +684,72 @@ def get_support_ticket_endpoint(ticket_id: str):
         logger.error(f"Error fetching ticket {ticket_id}: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
+@app.get("/support/tickets/{ticket_id}/evidence/{filename}", status_code=status.HTTP_200_OK)
+def get_ticket_evidence_file_endpoint(ticket_id: str, filename: str):
+    """Serve stored Playwright screenshot PNGs or report.json strictly from local verification storage."""
+    from backend.verification.storage import resolve_evidence_file
+
+    try:
+        path = resolve_evidence_file(ticket_id, filename)
+        media_type = "image/png" if path.suffix.lower() == ".png" else "application/json"
+        return FileResponse(str(path), media_type=media_type)
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+    except PermissionError as pe:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(pe))
+    except FileNotFoundError as fnf:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(fnf))
+
+@app.get("/support/tickets/{ticket_id}/verification", status_code=status.HTTP_200_OK)
+def get_ticket_verification_endpoint(ticket_id: str):
+    """Read-only endpoint returning local verification report JSON for a ticket."""
+    from backend.support.service import get_support_ticket
+    from backend.verification.storage import load_verification_report
+
+    ticket = get_support_ticket(ticket_id)
+    if not ticket:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Ticket '{ticket_id}' not found.")
+    report = load_verification_report(ticket_id) or ticket.get("verification_report") or {}
+    return {"ticket_id": ticket_id, "verification_report": report}
+
+@app.post("/support/tickets/{ticket_id}/verify", status_code=status.HTTP_200_OK)
+def verify_support_ticket_endpoint(
+    ticket_id: str,
+    operator: OperatorSession = Depends(require_operator_csrf),
+):
+    """Trigger Playwright/API verification on a ticket (authenticated Web UI operator + CSRF only)."""
+    try:
+        from backend.support.service import run_ticket_verification
+
+        out = run_ticket_verification(ticket_id, operator_name=operator.username)
+        return {
+            "status": "PASS" if (out.get("verification_report") or {}).get("passed") else "FAIL",
+            **out,
+        }
+    except ValueError as ve:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ve))
+    except PermissionError as pe:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(pe))
+    except Exception as e:
+        logger.error(f"Error verifying ticket {ticket_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
 @app.post("/support/tickets/{ticket_id}/approve", status_code=status.HTTP_200_OK)
-def approve_support_ticket_endpoint(ticket_id: str, payload: ApproveTicketRequest = None):
+def approve_support_ticket_endpoint(
+    ticket_id: str,
+    payload: ApproveTicketRequest = None,
+    operator: OperatorSession = Depends(require_operator_csrf),
+):
     """
-    Human-in-the-Loop Approval Gate:
-    Validates approval token, resumes LangGraph execution to Apply_Fix and Notify.
+    Human-in-the-Loop Approval Gate (Authenticated Web UI operator + CSRF ONLY).
+    Channels, webhooks, and anonymous callers get 401/403.
     """
     try:
         from backend.support.service import approve_support_ticket
-        op_name = payload.operator_name if payload else "human_operator"
-        updated_ticket = approve_support_ticket(ticket_id, operator_name=op_name)
+        updated_ticket = approve_support_ticket(ticket_id, operator_name=operator.username)
         return {
             "status": "SUCCESS",
-            "message": f"Remediation for ticket {ticket_id} approved and applied.",
+            "message": f"Remediation for ticket {ticket_id} approved by {operator.username}.",
             "ticket": updated_ticket
         }
     except ValueError as ve:
@@ -616,18 +761,26 @@ def approve_support_ticket_endpoint(ticket_id: str, payload: ApproveTicketReques
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
 @app.post("/support/tickets/{ticket_id}/reject", status_code=status.HTTP_200_OK)
-def reject_support_ticket_endpoint(ticket_id: str, payload: RejectTicketRequest = None):
+def reject_support_ticket_endpoint(
+    ticket_id: str,
+    payload: RejectTicketRequest,
+    operator: OperatorSession = Depends(require_operator_csrf),
+):
     """
-    Rejects the proposed remediation and logs the rejection in the audit log.
+    Rejects the proposed remediation with a required reason (Authenticated Web UI + CSRF ONLY).
     """
+    if not (payload.reason or "").strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Rejection reason is required.")
     try:
         from backend.support.service import reject_support_ticket
-        reason = payload.reason if payload else "Rejected by operator"
-        op_name = payload.operator_name if payload else "human_operator"
-        updated_ticket = reject_support_ticket(ticket_id, reason=reason, operator_name=op_name)
+        updated_ticket = reject_support_ticket(
+            ticket_id,
+            reason=payload.reason.strip(),
+            operator_name=operator.username,
+        )
         return {
             "status": "REJECTED",
-            "message": f"Remediation for ticket {ticket_id} rejected.",
+            "message": f"Remediation for ticket {ticket_id} rejected by {operator.username}.",
             "ticket": updated_ticket
         }
     except ValueError as ve:
@@ -638,8 +791,12 @@ def reject_support_ticket_endpoint(ticket_id: str, payload: RejectTicketRequest 
 
 
 @app.post("/support/tickets/{ticket_id}/coding-agent", status_code=status.HTTP_200_OK)
-def run_coding_agent_endpoint(ticket_id: str, payload: CodingAgentRunRequest = None):
-    """Triggers the Phase 3 Coding Agent on a routed code ticket (allowed repository only)."""
+def run_coding_agent_endpoint(
+    ticket_id: str,
+    payload: CodingAgentRunRequest = None,
+    operator: OperatorSession = Depends(require_operator_csrf),
+):
+    """Triggers Phase 3 Coding Agent + Phase 4 Verification (Authenticated Web UI + CSRF ONLY)."""
     try:
         from backend.support.service import trigger_coding_agent_for_ticket
         allow_prot = payload.allow_protected_paths if payload else False
@@ -648,11 +805,13 @@ def run_coding_agent_endpoint(ticket_id: str, payload: CodingAgentRunRequest = N
             ticket_id,
             allow_protected_paths=allow_prot,
             adapter_name=adapter_name,
+            operator_name=operator.username,
         )
         run_data = out.get("coding_agent_run") or {}
         return {
             "status": run_data.get("status", "SUCCESS"),
             "coding_agent_run": run_data,
+            "verification_report": out.get("verification_report"),
             "ticket": out.get("ticket"),
         }
     except ValueError as ve:
@@ -663,11 +822,65 @@ def run_coding_agent_endpoint(ticket_id: str, payload: CodingAgentRunRequest = N
         logger.error(f"Error running coding agent for {ticket_id}: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
+
+@app.post("/support/tickets/{ticket_id}/sync-pr", status_code=status.HTTP_200_OK)
+def sync_ticket_pr_endpoint(
+    ticket_id: str,
+    operator: OperatorSession = Depends(require_operator_csrf),
+):
+    """Poll GitHub API on demand to detect merged/closed PR state for one ticket."""
+    from backend.support.service import get_support_ticket
+
+    res = poll_open_prs_once(ticket_id=ticket_id)
+    ticket = get_support_ticket(ticket_id)
+    if not ticket:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Ticket '{ticket_id}' not found.")
+    return {"status": "SUCCESS", "operator": operator.username, **res, "ticket": ticket}
+
+
+@app.post("/support/github/poll", status_code=status.HTTP_200_OK)
+def poll_open_prs_endpoint(operator: OperatorSession = Depends(require_operator_csrf)):
+    """Poll GitHub API for all tickets with open PRs (authenticated operator + CSRF)."""
+    return {"status": "SUCCESS", "operator": operator.username, **poll_open_prs_once()}
+
+
+@app.post("/webhooks/github", status_code=status.HTTP_200_OK)
+async def github_webhook_endpoint(request: Request):
+    """
+    Optional signed GitHub webhook handler for PR merge/close events.
+    Disabled cleanly unless GITHUB_WEBHOOK_SECRET is configured in .env.
+    Never allows webhooks to approve tickets.
+    """
+    from backend.coding_agent.github_client import verify_github_webhook_signature
+
+    secret = (os.environ.get("GITHUB_WEBHOOK_SECRET") or "").strip()
+    if not secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="GitHub webhook is disabled (GITHUB_WEBHOOK_SECRET not configured). Polling is used instead.",
+        )
+    raw_body = await request.body()
+    sig_header = request.headers.get("x-hub-signature-256", "")
+    if not verify_github_webhook_signature(secret, raw_body, sig_header):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid GitHub webhook signature.")
+    try:
+        payload = json.loads(raw_body.decode("utf-8") or "{}")
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON webhook payload.")
+
+    event_name = (request.headers.get("x-github-event") or "").strip().lower()
+    if event_name and event_name != "pull_request":
+        return {"handled": False, "event": event_name}
+    return handle_github_webhook_payload(payload)
+
 # -----------------------------------------------------------------------------
 # Upload & Pipeline Orchestration Endpoints (Part 4 Item 6)
 # -----------------------------------------------------------------------------
 @app.post("/upload/csv", status_code=status.HTTP_200_OK)
-async def upload_csv_endpoint(file: UploadFile = File(...)):
+async def upload_csv_endpoint(
+    file: UploadFile = File(...),
+    _operator: OperatorSession = Depends(require_operator_csrf),
+):
     """Accepts CSV file upload, validates extension, and saves via active FileStore (data/ or GCS raw/)."""
     if not file.filename.lower().endswith(".csv"):
         raise HTTPException(
@@ -705,7 +918,10 @@ async def upload_csv_endpoint(file: UploadFile = File(...)):
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
 @app.post("/upload/documents", status_code=status.HTTP_200_OK)
-async def upload_documents_endpoint(files: List[UploadFile] = File(...)):
+async def upload_documents_endpoint(
+    files: List[UploadFile] = File(...),
+    _operator: OperatorSession = Depends(require_operator_csrf),
+):
     """Accepts document files (.md, .txt, .pdf), saves via active FileStore (docs/ or GCS docs/), and auto-indexes."""
     from backend.cloud.factories import get_file_store
 
@@ -752,7 +968,7 @@ async def upload_documents_endpoint(files: List[UploadFile] = File(...)):
     }
 
 @app.post("/pipeline/ingest-docs", status_code=status.HTTP_200_OK)
-def ingest_docs_endpoint():
+def ingest_docs_endpoint(_operator: OperatorSession = Depends(require_operator_csrf)):
     """Ingests and indexes all documents in docs/ (and GCS docs/) into active VectorStore."""
     global _SAMPLE_QUESTIONS_CACHE
     _SAMPLE_QUESTIONS_CACHE = None
@@ -799,7 +1015,7 @@ def get_pipeline_status_endpoint():
     }
 
 @app.post("/pipeline/run", status_code=status.HTTP_200_OK)
-def run_pipeline_endpoint():
+def run_pipeline_endpoint(_operator: OperatorSession = Depends(require_operator_csrf)):
     """Executes the universal PySpark cleaning pipeline and document ingestion."""
     global _SAMPLE_QUESTIONS_CACHE
     _SAMPLE_QUESTIONS_CACHE = None
@@ -978,6 +1194,7 @@ def trigger_project_index_endpoint(
     name: str,
     payload: Optional[ProjectIndexRequest] = None,
     store=Depends(get_code_store),
+    _operator: OperatorSession = Depends(require_operator_csrf),
 ):
     """Trigger full or incremental indexing of project `name`."""
     from project_init.config import get_project_config

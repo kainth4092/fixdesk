@@ -15,6 +15,7 @@ import {
 import Stamp from "./Stamp";
 import Skeleton from "./Skeleton";
 import ErrorState from "./ErrorState";
+import { authFetch } from "../lib/apiClient";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -149,7 +150,7 @@ export default function ProjectsView() {
     setIndexError(null);
     setIndexFeedback(null);
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `${API_BASE}/projects/${encodeURIComponent(selectedName)}/index`,
         {
           method: "POST",

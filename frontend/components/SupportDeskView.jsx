@@ -6,6 +6,7 @@ import StripBoard from "./StripBoard";
 import TicketDetail from "./TicketDetail";
 import ChannelStatus from "./ChannelStatus";
 import ErrorState from "./ErrorState";
+import { authFetch } from "../lib/apiClient";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -13,6 +14,8 @@ export default function SupportDeskView({
   onUpdatePendingCount = () => {},
   externalTicketId = null,
   onClearExternalTicket = () => {},
+  authState = { authenticated: false, username: null },
+  onOpenLogin = () => {},
 }) {
   const [tickets, setTickets] = useState([]);
   const [channels, setChannels] = useState([]);
@@ -31,6 +34,9 @@ export default function SupportDeskView({
   const [isRejecting, setIsRejecting] = useState(false);
   const [isRunningCodingAgent, setIsRunningCodingAgent] = useState(false);
   const [codingAgentError, setCodingAgentError] = useState(null);
+  const [isVerifying, setIsVerifying] = useState(false);
+  const [isSyncingPr, setIsSyncingPr] = useState(false);
+  const [verificationError, setVerificationError] = useState(null);
   const [stampAnimate, setStampAnimate] = useState(false);
   const [newTicketIds, setNewTicketIds] = useState([]);
 
@@ -186,13 +192,21 @@ export default function SupportDeskView({
   };
 
   const handleToggleChannel = async (channelId, enabled) => {
+    if (!authState?.authenticated) {
+      onOpenLogin();
+      return;
+    }
     setTogglingChannelId(channelId);
     try {
-      const res = await fetch(`${API_BASE}/support/channels/${channelId}/toggle`, {
+      const res = await authFetch(`${API_BASE}/support/channels/${channelId}/toggle`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled }),
       });
+      if (res.status === 401 || res.status === 403) {
+        onOpenLogin();
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         setChannels(data.channels || []);
@@ -239,14 +253,22 @@ export default function SupportDeskView({
   };
 
   const handleApprove = async (ticketId) => {
+    if (!authState?.authenticated) {
+      onOpenLogin();
+      return;
+    }
     setIsApproving(true);
     setNotificationBanner(null);
     try {
-      const res = await fetch(`${API_BASE}/support/tickets/${ticketId}/approve`, {
+      const res = await authFetch(`${API_BASE}/support/tickets/${ticketId}/approve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ operator_name: "Operations Admin" }),
+        body: JSON.stringify({}),
       });
+      if (res.status === 401 || res.status === 403) {
+        onOpenLogin();
+        throw new Error("Operator sign-in required for approval.");
+      }
       if (!res.ok) {
         const errJson = await res.json().catch(() => null);
         throw new Error(errJson?.detail || `HTTP ${res.status}`);
@@ -256,7 +278,7 @@ export default function SupportDeskView({
       setSelectedTicket(data.ticket);
       setNotificationBanner({
         type: "success",
-        text: `Ticket #${ticketId} approved and applied.`,
+        text: data.message || `Ticket #${ticketId} approved.`,
       });
       await fetchTickets(true);
     } catch (err) {
@@ -270,17 +292,30 @@ export default function SupportDeskView({
   };
 
   const handleReject = async (ticketId, reason) => {
+    if (!authState?.authenticated) {
+      onOpenLogin();
+      return;
+    }
+    const cleanReason = String(reason || "").trim();
+    if (!cleanReason) {
+      setNotificationBanner({
+        type: "error",
+        text: "Rejection reason is required.",
+      });
+      return;
+    }
     setIsRejecting(true);
     setNotificationBanner(null);
     try {
-      const res = await fetch(`${API_BASE}/support/tickets/${ticketId}/reject`, {
+      const res = await authFetch(`${API_BASE}/support/tickets/${ticketId}/reject`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          reason: reason || "Rejected by operator",
-          operator_name: "Operations Admin",
-        }),
+        body: JSON.stringify({ reason: cleanReason }),
       });
+      if (res.status === 401 || res.status === 403) {
+        onOpenLogin();
+        throw new Error("Operator sign-in required for rejection.");
+      }
       if (!res.ok) {
         const errJson = await res.json().catch(() => null);
         throw new Error(errJson?.detail || `HTTP ${res.status}`);
@@ -304,14 +339,22 @@ export default function SupportDeskView({
   };
 
   const handleRunCodingAgent = async (ticketId, allowProtectedPaths = false) => {
+    if (!authState?.authenticated) {
+      onOpenLogin();
+      return;
+    }
     setIsRunningCodingAgent(true);
     setCodingAgentError(null);
     try {
-      const res = await fetch(`${API_BASE}/support/tickets/${ticketId}/coding-agent`, {
+      const res = await authFetch(`${API_BASE}/support/tickets/${ticketId}/coding-agent`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ allow_protected_paths: Boolean(allowProtectedPaths) }),
       });
+      if (res.status === 401 || res.status === 403) {
+        onOpenLogin();
+        throw new Error("Operator sign-in required to run Coding Agent.");
+      }
       if (!res.ok) {
         const errJson = await res.json().catch(() => null);
         throw new Error(errJson?.detail || `HTTP ${res.status}`);
@@ -321,10 +364,15 @@ export default function SupportDeskView({
       const run = data.coding_agent_run || {};
       if (run.budget_stopped || run.status === "refused" || run.status === "needs_human") {
         setCodingAgentError(run.stop_reason || `Coding Agent stopped (${run.status}).`);
+      } else if (data.ticket?.status === "verification_failed") {
+        setNotificationBanner({
+          type: "error",
+          text: `Coding Agent finished but verification failed on PR #${run.pr_number || ""}.`,
+        });
       } else if (run.pr_url) {
         setNotificationBanner({
           type: run.status === "tests_failing" ? "error" : "success",
-          text: `Coding Agent finished (${run.status}): PR #${run.pr_number || ""} on ${run.branch_name || ""}`,
+          text: `Coding Agent finished (${data.ticket?.status || run.status}): PR #${run.pr_number || ""} on ${run.branch_name || ""}`,
         });
       }
       await fetchTickets(true);
@@ -335,11 +383,70 @@ export default function SupportDeskView({
     }
   };
 
+  const handleVerifyTicket = async (ticketId) => {
+    if (!authState?.authenticated) {
+      onOpenLogin();
+      return;
+    }
+    setIsVerifying(true);
+    setVerificationError(null);
+    try {
+      const res = await authFetch(`${API_BASE}/support/tickets/${ticketId}/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      if (res.status === 401 || res.status === 403) {
+        onOpenLogin();
+        throw new Error("Operator sign-in required to verify fixes.");
+      }
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        throw new Error(errJson?.detail || `HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      if (data.ticket) setSelectedTicket(data.ticket);
+      setNotificationBanner({
+        type: data.status === "PASS" ? "success" : "error",
+        text: `Verification ${data.status}: ${data.verification_report?.one_line_summary || ""}`,
+      });
+      await fetchTickets(true);
+    } catch (err) {
+      setVerificationError(err.message || "Verification run failed.");
+    } finally {
+      setIsVerifying(false);
+    }
+  };
+
+  const handleSyncPr = async (ticketId) => {
+    if (!authState?.authenticated) {
+      onOpenLogin();
+      return;
+    }
+    setIsSyncingPr(true);
+    try {
+      const res = await authFetch(`${API_BASE}/support/tickets/${ticketId}/sync-pr`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      if (res.status === 401 || res.status === 403) {
+        onOpenLogin();
+        return;
+      }
+      if (res.ok) {
+        const data = await res.json();
+        if (data.ticket) setSelectedTicket(data.ticket);
+        await fetchTickets(true);
+      }
+    } finally {
+      setIsSyncingPr(false);
+    }
+  };
+
   const pendingCount = tickets.filter(
     (t) => t.status === "fix_ready" && !t.is_flagged
   ).length;
   const appliedCount = tickets.filter(
-    (t) => t.status === "done" || t.status === "approved"
+    (t) => t.status === "done" || t.status === "approved" || t.status === "merged"
   ).length;
   const fixRate =
     tickets.length > 0 ? `${Math.round((appliedCount / tickets.length) * 100)}%` : "—";
@@ -476,14 +583,22 @@ export default function SupportDeskView({
         onClose={() => {
           setIsSheetOpen(false);
           setCodingAgentError(null);
+          setVerificationError(null);
         }}
         onApprove={handleApprove}
         onReject={handleReject}
         onRunCodingAgent={handleRunCodingAgent}
+        onVerifyTicket={handleVerifyTicket}
+        onSyncPr={handleSyncPr}
+        authState={authState}
+        onOpenLogin={onOpenLogin}
         isApproving={isApproving}
         isRejecting={isRejecting}
         isRunningCodingAgent={isRunningCodingAgent}
+        isVerifying={isVerifying}
+        isSyncingPr={isSyncingPr}
         codingAgentError={codingAgentError}
+        verificationError={verificationError}
         stampAnimate={stampAnimate}
       />
 

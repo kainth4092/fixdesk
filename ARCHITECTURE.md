@@ -311,3 +311,25 @@ Fixdesk separates laptop application runtime (Next.js, FastAPI, LangGraph, MCP, 
 ## 9. Phase 3 Autonomous Coding Agent (`backend/coding_agent/`)
 
 See [PHASE3_DESIGN.md](PHASE3_DESIGN.md) for the complete LangGraph workflow diagram (`Plan -> Retrieve -> TestFirst -> Edit -> Test (<= 2 retries) -> Commit -> Open PR -> Report`), `MemorySaver` checkpointer, isolated temporary git worktrees (`fix/<ticket-id>-<slug>`), allowlisted toolbelt (zero shell access), protected-file/change-limit policies, fine-grained single-repo `GITHUB_TOKEN` scope verification, and `backend/cloud/budget.py` daily cap enforcement.
+
+---
+
+## 10. Phase 4 Complete Human-in-the-Loop Flow (Message -> PR -> Verification -> Approval -> Merged)
+
+```mermaid
+flowchart TD
+    Msg["Client Phone / Channel (Telegram / Slack / Email / Simulator)"] -->|"Normalized + Injection Check"| Ingest["Support Desk Ingest + LangGraph Triage + Code RAG"]
+    Ingest -->|"approve command from channel"| Block["SECURITY_FLAGGED / HTTP 403 (Never Approves)"]
+    Ingest -->|"frontend_bug / backend_bug / api_issue"| Coding["Phase 3 Coding Agent (Isolated fix/* Worktree, Test-First, <=2 Retries)"]
+    Coding -->|"Opens PR + Runs Phase 4 Verifier"| Verify{"Frontend: Playwright 390px/1440px + Axe<br/>Backend: API Tests + Before/After Server"}
+    Verify -->|"Console / Network / Axe / API Fail"| Fail["Status: verification_failed -> Show Evidence + Notify Thread"]
+    Verify -->|"All Checks Pass"| Ready["Status: fix_ready + approval_token + ./data/verifications/ PNGs + PR Comment + Thread Reply"]
+    Ready -->|"Web UI Operator Sign-In (httpOnly Cookie + X-CSRF-Token + scrypt)"| Gate{"Human Review Gate"}
+    Gate -->|"Reject (Reason Required)"| Reject["Status: rejected + audit_log(operator, reason) + Thread Reply"]
+    Gate -->|"Approve (2-Step Confirm)"| Approved["Status: approved + audit_log(operator) + PR Comment + Thread Reply (Default: No Auto-Merge)"]
+    Approved -->|"Human Merges PR on GitHub"| Poll["60s GitHub PR Poller (or Optional Signed /webhooks/github)"]
+    Poll -->|"PR merged=True"| Merged["Status: merged + audit_log(PR_MERGED_BY_HUMAN) + Final Thread Reply"]
+```
+
+- **Auth & CSRF (`backend/auth.py`)**: Single-user login uses `hashlib.scrypt` (`ADMIN_PASSWORD_HASH`), `HMAC-SHA256` signed `httpOnly` cookie (`SESSION_SECRET`), sliding-window login rate limiter, and mandatory `X-CSRF-Token` verification on all mutating endpoints.
+- **Local Evidence Storage (`backend/verification/storage.py`)**: Screenshots and `report.json` live under git-ignored `./data/verifications/<ticket_id>/` on local disk (excluded from git and PostgreSQL/RDS) and load safely via `GET /support/tickets/{id}/evidence/{file}` (and Next.js `/api/evidence/...` proxy).

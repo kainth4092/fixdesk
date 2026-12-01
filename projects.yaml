@@ -21,6 +21,11 @@ projects:
       - "infra/init.sql"
     max_files_changed: 4
     max_lines_changed: 120
+    auto_merge_on_approval: false
+    frontend_dir: frontend
+    verify_urls:
+      - "/"
+    backend_health_path: "/health"
     channels:
       telegram:
         - "*"

@@ -105,3 +105,23 @@ def ensure_test_database():
             test_conn.close()
     except Exception as e:
         pass
+
+
+@pytest.fixture
+def operator_auth(monkeypatch):
+    """Configure ephemeral test operator credentials and authenticate a TestClient."""
+    from backend.auth import hash_password, login_rate_limiter
+
+    test_pass = "test-operator-pass"
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_PASSWORD_HASH", hash_password(test_pass))
+    monkeypatch.setenv("SESSION_SECRET", "test-session-secret-for-pytest-only-32bytes")
+    login_rate_limiter.reset()
+
+    def _authenticate(test_client):
+        res = test_client.post("/auth/login", json={"username": "admin", "password": test_pass})
+        assert res.status_code == 200, f"Test login failed: {res.text}"
+        csrf = res.json()["csrf_token"]
+        return {"X-CSRF-Token": csrf}
+
+    return _authenticate
