@@ -89,8 +89,8 @@ def normalize_message_text(
         original = original[:MAX_AUDIT_RAW_CHARS]
     cleaned = strip_html(original)
     was_truncated = False
-    if len(cleaned) > max_length:
-        cleaned = cleaned[: max_length - 3].rstrip() + "..."
+    if max_length >= 0 and len(cleaned) > max_length:
+        cleaned = cleaned[:max_length]
         was_truncated = True
     return cleaned, original, was_truncated
 
