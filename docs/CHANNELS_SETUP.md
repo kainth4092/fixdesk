@@ -22,7 +22,7 @@ Telegram bots take under 2 minutes to set up and work immediately from your phon
 3. Follow the two prompts:
    - **Bot display name**: e.g., `Fixdesk Support Bot`
    - **Bot username** *(must end with `bot`)*: e.g., `fixdesk_ops_support_bot`
-4. `@BotFather` replies with your **HTTP API Token** (looks like `123456789:AAH_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`). Keep this strictly secret — it is your `TELEGRAM_BOT_TOKEN`.
+4. `@BotFather` replies with your **HTTP API Token** (format: `<bot_id>:<bot_secret_token>`). Keep this strictly secret — it is your `TELEGRAM_BOT_TOKEN`.
 5. *(Optional for group chats)* If adding the bot to an engineering group chat, send `/setprivacy` to `@BotFather` -> pick your bot -> choose **Disable** so it can read messages without requiring `@bot` prefix, then invite the bot to your group.
 
 ### Step 2: Find Your Telegram User ID & Chat ID
@@ -33,7 +33,7 @@ Telegram bots take under 2 minutes to set up and work immediately from your phon
 
 ### Step 3: Add to `.env`
 ```ini
-TELEGRAM_BOT_TOKEN=123456789:AAH_your_bot_token_here
+TELEGRAM_BOT_TOKEN=<your_botfather_token_here>
 TELEGRAM_ALLOWED_USERS=123456789,@your_username
 TELEGRAM_ALLOWED_CHATS=
 TELEGRAM_POLL_TIMEOUT=20
