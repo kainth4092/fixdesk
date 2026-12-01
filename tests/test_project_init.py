@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -834,7 +835,7 @@ def test_postgres_store_sql_isolation_and_cli_roundtrip(fixture_repo, monkeypatc
 
     # CLI list check on real projects.yaml
     proc = subprocess.run(
-        ["./.venv/bin/project-init", "list"],
+        [sys.executable, "-m", "project_init.cli", "list"],
         capture_output=True,
         text=True,
         check=True,
