@@ -71,14 +71,16 @@ def hash_password(password: str) -> str:
         p=_SCRYPT_P,
         dklen=_SCRYPT_DKLEN,
     )
-    return f"scrypt${_b64u_encode(salt)}${_b64u_encode(dk)}"
+    return f"scrypt:{_b64u_encode(salt)}:{_b64u_encode(dk)}"
 
 
 def verify_password(password: str, encoded_hash: str) -> bool:
-    """Constant-time password check against a stored `scrypt$salt$dk` hash."""
+    """Constant-time password check against `scrypt:salt:dk` (or legacy `scrypt$salt$dk`) hash."""
     if not password or not encoded_hash:
         return False
-    parts = encoded_hash.strip().split("$")
+    raw = encoded_hash.strip()
+    sep = ":" if raw.startswith("scrypt:") else "$"
+    parts = raw.split(sep)
     if len(parts) != 3 or parts[0] != "scrypt":
         return False
     try:

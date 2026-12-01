@@ -155,9 +155,16 @@ def _create_ui_fixture_repo(tmp_path: Path, *, break_after: bool = False) -> Dic
 
 
 def test_auth_login_rate_limit_csrf_and_readonly_access(monkeypatch):
+    from backend.auth import verify_password
     pw = "StrongPass!99"
+    hashed = hash_password(pw)
+    assert "$" not in hashed
+    assert verify_password(pw, hashed) is True
+    # Backward compatibility with legacy `$` separator format
+    assert verify_password(pw, hashed.replace(":", "$")) is True
+
     monkeypatch.setenv("ADMIN_USERNAME", "admin")
-    monkeypatch.setenv("ADMIN_PASSWORD_HASH", hash_password(pw))
+    monkeypatch.setenv("ADMIN_PASSWORD_HASH", hashed)
     monkeypatch.setenv("SESSION_SECRET", "super-secret-test-session-key-123456")
     login_rate_limiter.reset()
 
