@@ -1021,7 +1021,7 @@ async def teams_webhook_endpoint(request: Request):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON Teams payload.")
 
     try:
-        adapter.verify_incoming_request(dict(request.headers), raw_body, payload=payload)
+        auth_info = adapter.verify_incoming_request(dict(request.headers), raw_body, payload=payload)
     except TeamsAuthError as tae:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(tae))
 
@@ -1039,14 +1039,34 @@ async def teams_webhook_endpoint(request: Request):
     try:
         norm = adapter.parse_incoming(payload)
         if not norm.text:
-            return {"status": "ignored", "reason": "empty_activity_text"}
+            return {
+                "type": "message",
+                "text": "FixDesk received an empty message. Please describe the issue after @FixDesk.",
+                "status": "ignored",
+                "reason": "empty_activity_text",
+            }
+        # Outgoing Webhooks rely on the synchronous HTTP response body for channel replies
+        is_hmac_mode = (auth_info or {}).get("mode") == "hmac"
         ticket = ingest_channel_message(
             norm,
             enforce_allowlist=True,
             adapter=adapter,
-            notify_on_channel=True,
+            notify_on_channel=not is_hmac_mode,
         )
-        return {"status": "SUCCESS", "ticket_id": ticket.get("id"), "ticket_status": ticket.get("status"), "ticket": ticket}
+        reply_summary = (
+            f"FixDesk Ticket {ticket.get('id')} [{ticket.get('status')}] "
+            f"(project: {ticket.get('target_project') or 'fixdesk'}, "
+            f"agent: {ticket.get('routed_agent') or 'triage'}): "
+            f"{(ticket.get('suspected_area') or 'Queued for investigation in FixDesk UI.')[:280]}"
+        )
+        return {
+            "type": "message",
+            "text": redact_secrets(reply_summary),
+            "status": "SUCCESS",
+            "ticket_id": ticket.get("id"),
+            "ticket_status": ticket.get("status"),
+            "ticket": ticket,
+        }
     except ChannelPermissionError as cpe:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(cpe))
     except RateLimitExceededError as rle:
