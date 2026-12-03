@@ -337,8 +337,19 @@ class TeamsAdapter(ChannelAdapter):
             explicit_project=payload.get("target_project"),
         )
 
-        # Strip ;messageid=... suffix for Teams conversation grouping when present
-        thread_root = conv_id.split(";")[0] if ";messageid=" in conv_id else (reply_to_id or conv_id)
+        # Keep ;messageid=<root_id> so separate channel posts stay distinct tickets while thread replies group together
+        reply_chain_id = str((channel_data.get("replyChain") or {}).get("id") or "").strip()
+        base_conv = conv_id.split(";")[0] if ";" in conv_id else conv_id
+        if ";messageid=" in conv_id:
+            thread_root = conv_id
+        elif reply_chain_id and base_conv:
+            thread_root = f"{base_conv};messageid={reply_chain_id}"
+        elif reply_to_id and base_conv:
+            thread_root = f"{base_conv};messageid={reply_to_id}"
+        elif msg_id and base_conv:
+            thread_root = f"{base_conv};messageid={msg_id}"
+        else:
+            thread_root = reply_to_id or conv_id or msg_id
 
         return NormalizedChannelMessage(
             sender_name=user_name,

@@ -231,11 +231,21 @@ def test_teams_disabled_when_unconfigured_and_jwt_hmac_verified(monkeypatch):
             jwks_resolver=lambda: [pub_jwk],
         )
 
-    # Parse incoming strips <at> mentions & preserves thread root
+    # Parse incoming strips <at> mentions & keeps separate channel posts distinct while replies match thread root
     norm = adapter.parse_incoming(payload)
     assert "<at>" not in norm.text
     assert "trailing whitespace" in norm.text
     assert adapter.is_sender_allowed(norm) is True
+    norm_reply = adapter.parse_incoming({**payload, "id": "teams-reply-2", "replyToId": "170001"})
+    assert norm_reply.thread_id == norm.thread_id
+    norm_other_post = adapter.parse_incoming(
+        {
+            **payload,
+            "id": "teams-act-other",
+            "conversation": {"id": "19:eng-support@thread.tacv2;messageid=170999"},
+        }
+    )
+    assert norm_other_post.thread_id != norm.thread_id
 
     # Fail-closed when user/channel not on allowlist
     bad_norm = adapter.parse_incoming({**payload, "from": {"aadObjectId": "intruder", "name": "Intruder"}})
