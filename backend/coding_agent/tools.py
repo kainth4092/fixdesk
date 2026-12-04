@@ -238,10 +238,28 @@ class AllowlistedCodingTools:
         if not target.exists():
             raise FileNotFoundError(f"File '{rel_posix}' does not exist in workspace.")
         existing = target.read_text(encoding="utf-8")
-        if old_text not in existing:
-            raise ValueError(f"Target snippet not found in '{rel_posix}'.")
-
-        updated = existing.replace(old_text, new_text, 1)
+        if old_text in existing:
+            updated = existing.replace(old_text, new_text, 1)
+        else:
+            # Fallback: allow exact single-block line match ignoring CRLF or trailing whitespace differences
+            norm_existing = existing.replace("\r\n", "\n")
+            existing_lines = norm_existing.splitlines()
+            old_lines = [ln.rstrip() for ln in old_text.replace("\r\n", "\n").splitlines()]
+            if not old_lines or not any(old_lines):
+                raise ValueError(f"Target snippet not found in '{rel_posix}'.")
+            stripped_existing = [ln.rstrip() for ln in existing_lines]
+            win = len(old_lines)
+            matches = [
+                idx
+                for idx in range(0, len(stripped_existing) - win + 1)
+                if stripped_existing[idx : idx + win] == old_lines
+            ]
+            if len(matches) != 1:
+                raise ValueError(f"Target snippet not found in '{rel_posix}'.")
+            hit_idx = matches[0]
+            new_lines = new_text.replace("\r\n", "\n").splitlines()
+            replaced_lines = existing_lines[:hit_idx] + new_lines + existing_lines[hit_idx + win :]
+            updated = "\n".join(replaced_lines) + ("\n" if norm_existing.endswith("\n") else "")
         target.write_text(updated, encoding="utf-8")
         if rel_posix not in self.files_written:
             self.files_written.append(rel_posix)

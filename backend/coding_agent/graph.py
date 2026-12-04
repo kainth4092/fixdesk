@@ -184,11 +184,14 @@ def _invoke_structured_llm(
     if phase in ("test_first", "edit"):
         structured = model.with_structured_output(EditPlanResponse)
         goal = (
-            "Write or update ONLY a failing reproduction test that demonstrates the bug. "
-            "Emit syntactically valid, complete test code (e.g. `def test_...():`, never bare `def:`)."
+            "Write or update ONLY a failing reproduction test file (e.g. a pytest file under `tests/` or `backend/`). "
+            "NEVER edit production source files during test_first — save production edits for the edit step. "
+            "Emit syntactically valid, complete test code (e.g. `def test_...():`, never bare `def:`). "
+            "Copy any `old_text` strictly verbatim from `code_context`."
             if phase == "test_first"
             else "Produce the minimal bugfix edits across non-protected files so all tests pass. "
-            "Fix any syntax/test issues in generated test files as well as the source bug."
+            "Fix any syntax/test issues in generated test files as well as the source bug. "
+            "For every `apply_patch`, copy `old_text` strictly verbatim from `code_context` including exact spaces and punctuation."
         )
         prompt = (
             f"{system_rules}\n\n"
@@ -376,7 +379,27 @@ def create_coding_agent_graph(
             msg = str(exc)
             trace.append({"step": "test_first", "status": "budget_exceeded", "summary": msg})
             return {**state, "status": "budget_exceeded", "budget_stopped": True, "stop_reason": msg, "trace": trace}
-        except (ProtectedFileError, ChangeLimitError, ValueError, FileNotFoundError) as exc:
+        except ValueError as exc:
+            if llm_runner is not None:
+                msg = dual_redact_secrets(str(exc))
+                trace.append({"step": "test_first", "status": "needs_human", "summary": msg})
+                return {**state, "status": "needs_human", "stop_reason": msg, "trace": trace}
+            baseline = tools.run_tests()
+            trace.append(
+                {
+                    "step": "test_first",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "summary": f"Baseline test pass={baseline['passed']} (repro patch skipped: {dual_redact_secrets(str(exc))})",
+                }
+            )
+            return {
+                **state,
+                "repro_test_written": repro_written,
+                "baseline_test_passed": bool(baseline["passed"]),
+                "baseline_test_output": baseline["output"],
+                "trace": trace,
+            }
+        except (ProtectedFileError, ChangeLimitError, FileNotFoundError) as exc:
             msg = dual_redact_secrets(str(exc))
             trace.append({"step": "test_first", "status": "needs_human", "summary": msg})
             return {**state, "status": "needs_human", "stop_reason": msg, "trace": trace}
@@ -403,35 +426,52 @@ def create_coding_agent_graph(
 
         latest_failure = state.get("final_test_output") or state.get("baseline_test_output") or ""
         try:
-            edit_out = _invoke_structured_llm(
-                "edit",
-                {
-                    "ticket_id": state.get("ticket_id"),
-                    "ticket_message": state.get("ticket_message"),
-                    "plan_summary": state.get("plan_summary"),
-                    "file_snippets": file_snippets,
-                    "test_output": latest_failure,
-                    "attempt": retries + 1,
-                },
-                llm_runner=llm_runner,
-            )
-            parsed = EditPlanResponse.model_validate(edit_out)
-
-            # Enforce prompt-injection check against planned edits & paths
-            for op in parsed.edits:
-                # Reject protected file writes explicitly
-                prot_reason = check_protected_write(
-                    op.file_path,
-                    new_content=op.content or op.new_text,
-                    extra_globs=tools.project_cfg.protected_paths,
-                    allow_protected=bool(state.get("allow_protected_paths")),
+            max_patch_attempts = 2 if llm_runner is None else 1
+            parsed = None
+            for patch_try in range(max_patch_attempts):
+                edit_out = _invoke_structured_llm(
+                    "edit",
+                    {
+                        "ticket_id": state.get("ticket_id"),
+                        "ticket_message": state.get("ticket_message"),
+                        "plan_summary": state.get("plan_summary"),
+                        "file_snippets": file_snippets,
+                        "test_output": latest_failure,
+                        "attempt": retries + 1,
+                    },
+                    llm_runner=llm_runner,
                 )
-                if prot_reason:
-                    raise ProtectedFileError(prot_reason)
-                if op.action == "write_file":
-                    tools.write_file(op.file_path, op.content)
-                else:
-                    tools.apply_patch(op.file_path, op.old_text, op.new_text)
+                parsed = EditPlanResponse.model_validate(edit_out)
+
+                # Enforce prompt-injection check against planned edits & paths
+                for op in parsed.edits:
+                    prot_reason = check_protected_write(
+                        op.file_path,
+                        new_content=op.content or op.new_text,
+                        extra_globs=tools.project_cfg.protected_paths,
+                        allow_protected=bool(state.get("allow_protected_paths")),
+                    )
+                    if prot_reason:
+                        raise ProtectedFileError(prot_reason)
+                try:
+                    for op in parsed.edits:
+                        if op.action == "write_file":
+                            tools.write_file(op.file_path, op.content)
+                        else:
+                            tools.apply_patch(op.file_path, op.old_text, op.new_text)
+                    break
+                except ValueError as patch_exc:
+                    if patch_try + 1 >= max_patch_attempts:
+                        raise
+                    latest_failure = (
+                        f"{latest_failure}\nPrevious patch error: {patch_exc}. "
+                        "Refresh exact lines from code_context and emit apply_patch with verbatim old_text."
+                    ).strip()
+                    for rp in list(file_snippets.keys()):
+                        try:
+                            file_snippets[rp] = tools.read_file(rp)
+                        except Exception:
+                            pass
 
             diff_stats = tools.check_diff_within_limits()
             trace.append(
