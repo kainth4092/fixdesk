@@ -255,6 +255,19 @@ class AllowlistedCodingTools:
                 if stripped_existing[idx : idx + win] == old_lines
             ]
             if len(matches) != 1:
+                # Secondary fallback: single-unique match ignoring leading/internal whitespace differences
+                ws_old = [" ".join(ln.split()) for ln in old_lines]
+                non_empty = [ln for ln in ws_old if ln]
+                if len(non_empty) >= 2 or (len(non_empty) == 1 and len(non_empty[0]) >= 16):
+                    ws_existing = [" ".join(ln.split()) for ln in existing_lines]
+                    ws_matches = [
+                        idx
+                        for idx in range(0, len(ws_existing) - win + 1)
+                        if ws_existing[idx : idx + win] == ws_old
+                    ]
+                    if len(ws_matches) == 1:
+                        matches = ws_matches
+            if len(matches) != 1:
                 raise ValueError(f"Target snippet not found in '{rel_posix}'.")
             hit_idx = matches[0]
             new_lines = new_text.replace("\r\n", "\n").splitlines()

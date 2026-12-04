@@ -465,7 +465,8 @@ def create_coding_agent_graph(
                         raise
                     latest_failure = (
                         f"{latest_failure}\nPrevious patch error: {patch_exc}. "
-                        "Refresh exact lines from code_context and emit apply_patch with verbatim old_text."
+                        "Do NOT guess snippets again: either copy old_text verbatim from code_context, "
+                        "or emit action='write_file' with the COMPLETE updated file content preserving all unchanged lines."
                     ).strip()
                     for rp in list(file_snippets.keys()):
                         try:
