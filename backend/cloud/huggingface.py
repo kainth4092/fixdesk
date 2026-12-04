@@ -39,10 +39,10 @@ logger = logging.getLogger("FixdeskHuggingFace")
 
 
 def _extract_json_text(raw: Any) -> str:
-    """Extract clean JSON object text from plain or Markdown-fenced model output."""
+    """Extract clean JSON object text from plain, reasoning-tagged, or Markdown-fenced model output."""
     if isinstance(raw, list):
         raw = "\n".join(str(x.get("text", x) if isinstance(x, dict) else x) for x in raw)
-    text = str(raw or "").strip()
+    text = re.sub(r"<think>[\s\S]*?</think>", "", str(raw or ""), flags=re.IGNORECASE).strip()
     fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
     if fence:
         text = fence.group(1).strip()
