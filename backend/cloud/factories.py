@@ -14,11 +14,13 @@ from backend.cloud.config import (
     get_storage_backend,
     get_vector_backend,
     is_valid_gemini_api_key,
+    is_valid_hf_api_token,
 )
 from backend.cloud.gcp_ai import VertexEmbeddingClient, VertexLlmClient
 from backend.cloud.gcp_bigquery import BigQuerySalesStore
 from backend.cloud.gcp_storage import GcsFileStore
 from backend.cloud.gcp_vector import BigQueryCodeVectorStore, BigQueryVectorStore
+from backend.cloud.huggingface import HuggingFaceLlmClient
 from backend.cloud.interfaces import (
     CloudPrivacyError,
     EmbeddingClient,
@@ -64,19 +66,28 @@ def get_llm_client(
                 "Vertex AI LLM call refused: project has `cloud_index_allowed: false` in projects.yaml."
             )
         return VertexLlmClient()
+    if choice == "huggingface":
+        if not cloud_allowed:
+            raise CloudPrivacyError(
+                "Hugging Face LLM call refused: project has `cloud_index_allowed: false` in projects.yaml."
+            )
+        hf_client = HuggingFaceLlmClient()
+        return hf_client if hf_client.is_configured() else None
     if choice in ("gemini_api", "local"):
         if not cloud_allowed:
             return None
         client = GeminiApiLlmClient()
         return client if client.is_configured() else None
 
-    # auto mode: prefer Vertex AI via ADC when configured, else Gemini Developer API key
+    # auto mode: prefer Vertex AI via ADC, else Gemini Developer API key, else Hugging Face token
     if cloud_allowed and get_gcp_project_id():
         adc = check_adc_status()
         if adc.get("adc_ready"):
             return VertexLlmClient()
     if cloud_allowed and is_valid_gemini_api_key():
         return GeminiApiLlmClient()
+    if cloud_allowed and is_valid_hf_api_token():
+        return HuggingFaceLlmClient()
     return None
 
 

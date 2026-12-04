@@ -48,7 +48,7 @@ def get_file_store_backend(override: Optional[str] = None) -> str:
 
 def get_llm_backend(override: Optional[str] = None) -> str:
     val = (override or _env_lower("LLM_BACKEND", "auto")).strip().lower()
-    return val if val in ("auto", "vertexai", "gemini_api", "local") else "auto"
+    return val if val in ("auto", "vertexai", "gemini_api", "local", "huggingface") else "auto"
 
 
 def get_embedding_backend(override: Optional[str] = None) -> str:
@@ -101,3 +101,22 @@ def get_bq_max_bytes_billed() -> int:
 def is_valid_gemini_api_key() -> bool:
     key = os.environ.get("GOOGLE_API_KEY", "").strip()
     return bool(key and not key.startswith("your_") and not key.startswith("test_placeholder_"))
+
+
+def is_valid_hf_api_token() -> bool:
+    tok = os.environ.get("HF_TOKEN", "").strip()
+    return bool(tok and not tok.startswith("your_") and not tok.startswith("test_placeholder_"))
+
+
+def get_hf_model() -> str:
+    return (
+        os.environ.get("HF_MODEL", "Qwen/Qwen2.5-Coder-32B-Instruct").strip()
+        or "Qwen/Qwen2.5-Coder-32B-Instruct"
+    )
+
+
+def get_hf_base_url() -> str:
+    return (
+        os.environ.get("HF_BASE_URL", "https://router.huggingface.co/v1").strip().rstrip("/")
+        or "https://router.huggingface.co/v1"
+    )
