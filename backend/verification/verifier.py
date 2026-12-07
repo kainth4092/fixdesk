@@ -76,8 +76,9 @@ def _sanitized_server_env(workspace_root: Path, port: int, extra_env: Optional[D
 def _wait_for_http(url: str, timeout_seconds: float = 25.0) -> bool:
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
+        remaining = max(0.5, min(10.0, deadline - time.monotonic()))
         try:
-            with httpx.Client(timeout=2.0) as client:
+            with httpx.Client(timeout=remaining) as client:
                 r = client.get(url)
                 if r.status_code < 600:
                     return True
@@ -157,6 +158,11 @@ def _start_frontend_server(work_dir: Path, cfg: ProjectConfig, port: int) -> sub
     if not (fe_sub / "node_modules").exists() and main_nm.exists():
         env["NODE_PATH"] = str(main_nm)
         env["PATH"] = f"{main_nm / '.bin'}{os.pathsep}{env['PATH']}"
+        if (fe_sub / "package.json").exists():
+            try:
+                os.symlink(str(main_nm), str(fe_sub / "node_modules"))
+            except OSError:
+                pass
 
     if cfg.frontend_start_cmd:
         formatted = cfg.frontend_start_cmd.replace("{port}", str(port))
@@ -190,7 +196,7 @@ def _start_frontend_server(work_dir: Path, cfg: ProjectConfig, port: int) -> sub
                 next_bin = (fe_sub / "node_modules" / ".bin" / "next")
                 if not next_bin.exists():
                     next_bin = main_nm / ".bin" / "next"
-                cmd = [str(next_bin), "dev", "-p", str(port), "-H", "127.0.0.1"] if next_bin.exists() else ["npx", "next", "dev", "-p", str(port), "-H", "127.0.0.1"]
+                cmd = [str(next_bin), "dev", "--webpack", "-p", str(port), "-H", "127.0.0.1"] if next_bin.exists() else ["npx", "next", "dev", "--webpack", "-p", str(port), "-H", "127.0.0.1"]
                 return subprocess.Popen(cmd, cwd=str(fe_sub), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         except Exception:
             pass
@@ -270,14 +276,14 @@ def _verify_frontend_ticket(
                 after_port = find_free_port()
                 after_proc = _start_frontend_server(after_dir, cfg, after_port)
                 resolved_after_url = f"http://127.0.0.1:{after_port}"
-                if not _wait_for_http(resolved_after_url, timeout_seconds=30.0):
+                if not _wait_for_http(resolved_after_url, timeout_seconds=60.0):
                     raise RuntimeError(f"Fix branch frontend failed to start on {resolved_after_url}")
 
             if not resolved_before_url and before_dir is not None and before_dir.exists():
                 before_port = find_free_port()
                 before_proc = _start_frontend_server(before_dir, cfg, before_port)
                 resolved_before_url = f"http://127.0.0.1:{before_port}"
-                if not _wait_for_http(resolved_before_url, timeout_seconds=30.0):
+                if not _wait_for_http(resolved_before_url, timeout_seconds=60.0):
                     resolved_before_url = None
 
             cfg_file = out_dir / ".playwright_cfg.json"

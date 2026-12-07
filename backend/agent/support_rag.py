@@ -18,6 +18,21 @@ FRONTEND_PATH_HINTS = ("frontend/", ".jsx", ".tsx", ".css", "components/")
 BACKEND_PATH_HINTS = ("backend/", "mcp_server/", "pipelines/", "project_init/", "infra/", ".py", ".sql")
 
 
+_EXPLICIT_FILE_RE = re.compile(
+    r"[A-Za-z0-9_./-]*[A-Za-z0-9_-]+\.(?:py|jsx|tsx|js|ts|mjs|css|sql|ya?ml)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_file_hints(text: str) -> List[str]:
+    seen: List[str] = []
+    for match in _EXPLICIT_FILE_RE.findall(text or ""):
+        clean = match.strip("./").lower()
+        if clean and clean not in seen:
+            seen.append(clean)
+    return seen
+
+
 def _extract_query_terms(text: str) -> set[str]:
     stop = {
         "the", "and", "for", "with", "when", "that", "this", "from", "into",
@@ -25,7 +40,7 @@ def _extract_query_terms(text: str) -> set[str]:
     }
     return {
         tok.lower()
-        for tok in re.findall(r"[A-Za-z0-9_/-]{3,}", text or "")
+        for tok in re.findall(r"[A-Za-z0-9_./-]{3,}", text or "")
         if tok.lower() not in stop
     }
 
@@ -38,6 +53,13 @@ def _score_relevance(query: str, chunk: Dict[str, Any], agent_role: str) -> floa
     terms = _extract_query_terms(query)
     hits = sum(1 for t in terms if t in haystack)
     bonus = min(hits * 0.12, 0.45)
+
+    for file_hint in _extract_file_hints(query):
+        basename = file_hint.rsplit("/", 1)[-1]
+        if file_hint in path:
+            bonus += 0.50
+        elif basename and basename in path:
+            bonus += 0.35
 
     if agent_role == "frontend_agent" and any(h in path for h in FRONTEND_PATH_HINTS):
         bonus += 0.15
@@ -96,15 +118,35 @@ def retrieve_code_context_for_ticket(
         return [], f"No query text available to search codebase for project '{target_project}'."
 
     want_code_only = agent_role != "question_agent"
+    file_hints = _extract_file_hints(clean_query)
     try:
         if search_fn is None:
             from project_init.retriever import search_codebase as default_search
-            raw_hits = default_search(
-                project=target_project,
-                query=clean_query,
-                top_k=max(top_k * 2, 6),
-                code_only=want_code_only,
+            raw_hits = list(
+                default_search(
+                    project=target_project,
+                    query=clean_query,
+                    top_k=max(top_k * 2, 6),
+                    code_only=want_code_only,
+                )
+                or []
             )
+            if file_hints:
+                seen_paths = {str(item.get("file_path") or "").lower() for item in raw_hits}
+                missing_hints = [
+                    h.rsplit("/", 1)[-1]
+                    for h in file_hints
+                    if not any(h in p or h.rsplit("/", 1)[-1] in p for p in seen_paths)
+                ]
+                if missing_hints:
+                    hint_hits = default_search(
+                        project=target_project,
+                        query=" ".join(missing_hints),
+                        top_k=max(top_k, 4),
+                        code_only=want_code_only,
+                    )
+                    if hint_hits:
+                        raw_hits.extend(hint_hits)
         else:
             try:
                 raw_hits = search_fn(
