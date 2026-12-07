@@ -8,7 +8,8 @@ with a retry loop capped at 2 retries and a MemorySaver checkpointer for chat me
 
 import logging
 from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.memory import MemorySaver
+
+from backend.agent.checkpointer import get_checkpointer
 
 from backend.agent.state import AgentState
 from backend.agent.nodes import (
@@ -17,7 +18,7 @@ from backend.agent.nodes import (
 
 logger = logging.getLogger("AgentGraph")
 
-def build_agent_graph():
+def build_agent_graph(checkpointer=None):
     """
     Constructs and compiles the LangGraph StateGraph.
     """
@@ -45,11 +46,11 @@ def build_agent_graph():
         }
     )
     
-    # Attach memory checkpointer for multi-turn conversational context
-    checkpointer = MemorySaver()
-    compiled_app = workflow.compile(checkpointer=checkpointer)
-    
-    logger.info("LangGraph workflow compiled successfully with MemorySaver checkpointer.")
+    # Attach persistent Postgres checkpointer (with MemorySaver fallback)
+    saver = checkpointer or get_checkpointer()
+    compiled_app = workflow.compile(checkpointer=saver)
+
+    logger.info("LangGraph workflow compiled successfully with persistent checkpointer.")
     return compiled_app
 
 # Singleton instance of compiled agent graph

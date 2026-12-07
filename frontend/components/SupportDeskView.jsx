@@ -59,6 +59,55 @@ export default function SupportDeskView({
   const [customMessage, setCustomMessage] = useState("");
 
   const knownIdsRef = useRef(new Set());
+  const mountedRef = useRef(true);
+
+  const pollBackgroundJob = async (jobId) => {
+    const cleanId = String(jobId || "").trim();
+    if (!cleanId) {
+      throw new Error("Missing background job identifier.");
+    }
+    const maxAttempts = 240;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (!mountedRef.current) {
+        return null;
+      }
+      const pollRes = await authFetch(`${API_BASE}/ops/jobs/${encodeURIComponent(cleanId)}`);
+      if (pollRes.status === 401 || pollRes.status === 403) {
+        onOpenLogin();
+        throw new Error("Operator sign-in required to check background job.");
+      }
+      if (!pollRes.ok) {
+        const errJson = await pollRes.json().catch(() => null);
+        throw new Error(errJson?.detail || `HTTP ${pollRes.status}`);
+      }
+      const payload = await pollRes.json();
+      const job = payload?.job;
+      if (job?.status === "completed") {
+        return job.result || {};
+      }
+      if (job?.status === "failed") {
+        throw new Error(job.error || "Background job failed.");
+      }
+    }
+    throw new Error("Background job timed out while waiting for completion.");
+  };
+
+  const resolveAsyncActionResponse = async (res, authMessage) => {
+    if (res.status === 401 || res.status === 403) {
+      onOpenLogin();
+      throw new Error(authMessage);
+    }
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => null);
+      throw new Error(errJson?.detail || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    if (res.status === 202 || data?.job_id) {
+      return pollBackgroundJob(data.job_id);
+    }
+    return data;
+  };
 
   const fetchDlq = async () => {
     try {
@@ -139,6 +188,7 @@ export default function SupportDeskView({
 
   useEffect(() => {
     let cancelled = false;
+    mountedRef.current = true;
     (async () => {
       try {
         const res = await fetch(`${API_BASE}/support/tickets`);
@@ -179,14 +229,38 @@ export default function SupportDeskView({
       }
     })();
 
-    const timer = setInterval(() => {
+    let pollCount = 0;
+    const isDocumentVisible = () =>
+      typeof document === "undefined" || document.visibilityState === "visible";
+
+    const runPollCycle = (forceOps = false) => {
+      if (cancelled || !isDocumentVisible()) return;
+      pollCount += 1;
       fetchTickets(true);
-      fetchChannels();
-      fetchDlq();
-    }, 8000);
+      if (forceOps || pollCount % 2 === 0) {
+        fetchChannels();
+        fetchDlq();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (!cancelled && isDocumentVisible()) {
+        runPollCycle(true);
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    const timer = setInterval(() => runPollCycle(false), 15000);
     return () => {
       cancelled = true;
+      mountedRef.current = false;
       clearInterval(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -462,20 +536,13 @@ export default function SupportDeskView({
     setIsRunningCodingAgent(true);
     setCodingAgentError(null);
     try {
-      const res = await authFetch(`${API_BASE}/support/tickets/${ticketId}/coding-agent`, {
+      const res = await authFetch(`${API_BASE}/support/tickets/${ticketId}/coding-agent?async_job=true`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ allow_protected_paths: Boolean(allowProtectedPaths) }),
       });
-      if (res.status === 401 || res.status === 403) {
-        onOpenLogin();
-        throw new Error("Operator sign-in required to run Coding Agent.");
-      }
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => null);
-        throw new Error(errJson?.detail || `HTTP ${res.status}`);
-      }
-      const data = await res.json();
+      const data = await resolveAsyncActionResponse(res, "Operator sign-in required to run Coding Agent.");
+      if (!data || !mountedRef.current) return;
       if (data.ticket) setSelectedTicket(data.ticket);
       const run = data.coding_agent_run || {};
       if (run.budget_stopped || run.status === "refused" || run.status === "needs_human") {
@@ -493,9 +560,9 @@ export default function SupportDeskView({
       }
       await fetchTickets(true);
     } catch (err) {
-      setCodingAgentError(err.message || "Coding Agent request failed.");
+      if (mountedRef.current) setCodingAgentError(err.message || "Coding Agent request failed.");
     } finally {
-      setIsRunningCodingAgent(false);
+      if (mountedRef.current) setIsRunningCodingAgent(false);
     }
   };
 
@@ -507,19 +574,12 @@ export default function SupportDeskView({
     setIsVerifying(true);
     setVerificationError(null);
     try {
-      const res = await authFetch(`${API_BASE}/support/tickets/${ticketId}/verify`, {
+      const res = await authFetch(`${API_BASE}/support/tickets/${ticketId}/verify?async_job=true`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
       });
-      if (res.status === 401 || res.status === 403) {
-        onOpenLogin();
-        throw new Error("Operator sign-in required to verify fixes.");
-      }
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => null);
-        throw new Error(errJson?.detail || `HTTP ${res.status}`);
-      }
-      const data = await res.json();
+      const data = await resolveAsyncActionResponse(res, "Operator sign-in required to verify fixes.");
+      if (!data || !mountedRef.current) return;
       if (data.ticket) setSelectedTicket(data.ticket);
       setNotificationBanner({
         type: data.status === "PASS" ? "success" : "error",
@@ -527,9 +587,9 @@ export default function SupportDeskView({
       });
       await fetchTickets(true);
     } catch (err) {
-      setVerificationError(err.message || "Verification run failed.");
+      if (mountedRef.current) setVerificationError(err.message || "Verification run failed.");
     } finally {
-      setIsVerifying(false);
+      if (mountedRef.current) setIsVerifying(false);
     }
   };
 

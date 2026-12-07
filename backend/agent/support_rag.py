@@ -44,6 +44,11 @@ def _score_relevance(query: str, chunk: Dict[str, Any], agent_role: str) -> floa
     elif agent_role == "backend_api_agent" and any(h in path for h in BACKEND_PATH_HINTS):
         bonus += 0.10
 
+    if agent_role != "question_agent":
+        from project_init.retriever import is_code_file_path
+        if not is_code_file_path(path):
+            bonus -= 0.35
+
     return base_score + bonus
 
 
@@ -90,12 +95,26 @@ def retrieve_code_context_for_ticket(
     if not clean_query:
         return [], f"No query text available to search codebase for project '{target_project}'."
 
+    want_code_only = agent_role != "question_agent"
     try:
         if search_fn is None:
             from project_init.retriever import search_codebase as default_search
-            raw_hits = default_search(project=target_project, query=clean_query, top_k=max(top_k * 2, 6))
+            raw_hits = default_search(
+                project=target_project,
+                query=clean_query,
+                top_k=max(top_k * 2, 6),
+                code_only=want_code_only,
+            )
         else:
-            raw_hits = search_fn(project=target_project, query=clean_query, top_k=max(top_k * 2, 6))
+            try:
+                raw_hits = search_fn(
+                    project=target_project,
+                    query=clean_query,
+                    top_k=max(top_k * 2, 6),
+                    code_only=want_code_only,
+                )
+            except TypeError:
+                raw_hits = search_fn(project=target_project, query=clean_query, top_k=max(top_k * 2, 6))
     except Exception as exc:
         logger.warning(f"Code RAG lookup unavailable for project '{target_project}': {redact_secrets(str(exc))}")
         return [], (

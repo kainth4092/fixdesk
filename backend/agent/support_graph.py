@@ -7,7 +7,8 @@ Uses LangGraph MemorySaver checkpointer for Human-in-the-Loop approval pausing.
 """
 
 from langgraph.graph import StateGraph, END
-from langgraph.checkpoint.memory import MemorySaver
+
+from backend.agent.checkpointer import get_checkpointer
 
 from backend.agent.support_state import SupportState
 from backend.agent.support_nodes import (
@@ -157,8 +158,8 @@ def create_support_graph(checkpointer=None):
     workflow.add_edge("apply_fix", "notify")
     workflow.add_edge("notify", END)
 
-    # Compile with checkpointer and human-in-the-loop interruption
-    memory = checkpointer or MemorySaver()
+    # Compile with persistent Postgres checkpointer and human-in-the-loop interruption
+    memory = checkpointer or get_checkpointer()
     compiled_app = workflow.compile(
         checkpointer=memory,
         interrupt_before=["apply_fix"],
@@ -166,5 +167,5 @@ def create_support_graph(checkpointer=None):
     return compiled_app
 
 # Singleton instance of compiled support graph
-support_memory = MemorySaver()
+support_memory = get_checkpointer()
 support_graph = create_support_graph(support_memory)

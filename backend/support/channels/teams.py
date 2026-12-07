@@ -15,6 +15,7 @@ See `docs/TEAMS_SETUP.md` for IT administrator setup instructions.
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -50,6 +51,27 @@ _JWKS_TTL_SECONDS = 3600
 
 class TeamsAuthError(PermissionError):
     """Raised when an inbound Teams webhook fails JWT or HMAC authentication."""
+
+
+def validate_teams_workflow_webhook_url(url: str) -> str:
+    """Validate that a Teams Workflow webhook URL uses HTTPS and targets a public host (SSRF guard)."""
+    clean = str(url or "").strip()
+    if not clean:
+        raise ValueError("Empty Teams Workflow webhook URL.")
+    parsed = urlparse(clean)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError("Teams Workflow webhook URL must use https:// with a valid hostname.")
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "ip6-localhost") or host.endswith(".local"):
+        raise ValueError("Teams Workflow webhook URL cannot target localhost or .local addresses.")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved:
+            raise ValueError("Teams Workflow webhook URL cannot target private or link-local IPs.")
+    except ValueError as exc:
+        if "cannot target" in str(exc):
+            raise
+    return clean
 
 
 def verify_teams_hmac_signature(
@@ -234,6 +256,29 @@ class TeamsAdapter(ChannelAdapter):
     @property
     def webhook_hmac_secret(self) -> str:
         return self._env("TEAMS_WEBHOOK_HMAC_SECRET")
+
+    @property
+    def channel_webhook_url(self) -> str:
+        return self._env("TEAMS_CHANNEL_WEBHOOK_URL")
+
+    def _resolve_workflow_webhook_url(self, metadata: Optional[Dict[str, Any]] = None) -> Optional[str]:
+        """Resolve a safe HTTPS Teams Workflow incoming webhook URL for async channel updates."""
+        meta = metadata or {}
+        channel_id = str(meta.get("channel_id") or "").strip()
+        raw_map = self._env("TEAMS_CHANNEL_WEBHOOK_MAP_JSON")
+        chosen = ""
+        if raw_map and channel_id:
+            try:
+                parsed_map = json.loads(raw_map)
+                if isinstance(parsed_map, dict):
+                    chosen = str(parsed_map.get(channel_id) or "").strip()
+            except Exception:
+                logger.warning("[TeamsAdapter] Invalid TEAMS_CHANNEL_WEBHOOK_MAP_JSON; ignoring map.")
+        if not chosen:
+            chosen = self.channel_webhook_url
+        if not chosen:
+            return None
+        return validate_teams_workflow_webhook_url(chosen)
 
     def is_configured(self) -> bool:
         """True only when Azure Bot / M365 Agents credentials or Outgoing Webhook HMAC secret exist."""
@@ -427,65 +472,126 @@ class TeamsAdapter(ChannelAdapter):
             raise RuntimeError("Teams OAuth2 response missing access_token.")
         return str(tok)
 
+    def _send_workflow_webhook_reply(self, safe_text: str, metadata: Optional[Dict[str, Any]] = None) -> bool:
+        """Send an Adaptive Card notification via Teams Workflows Incoming Webhook URL."""
+        try:
+            webhook_url = self._resolve_workflow_webhook_url(metadata)
+        except ValueError as exc:
+            logger.warning(f"[TeamsAdapter] Rejected unsafe TEAMS_CHANNEL_WEBHOOK_URL: {redact_secrets(str(exc))}")
+            return False
+        if not webhook_url:
+            return False
+
+        card_payload: Dict[str, Any] = {
+            "type": "message",
+            "text": safe_text,
+            "attachments": [
+                {
+                    "contentType": "application/vnd.microsoft.card.adaptive",
+                    "contentUrl": None,
+                    "content": {
+                        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                        "type": "AdaptiveCard",
+                        "version": "1.4",
+                        "body": [
+                            {
+                                "type": "TextBlock",
+                                "text": safe_text,
+                                "wrap": True,
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+        own_client = self.client_factory() if self.client_factory else httpx.Client(timeout=15.0)
+        try:
+            resp = retry_with_backoff(
+                lambda: own_client.post(
+                    webhook_url,
+                    headers={"Content-Type": "application/json"},
+                    json=card_payload,
+                ),
+                max_attempts=3,
+                base_delay=0.3,
+            )
+            if resp.status_code not in (200, 201, 202):
+                logger.warning(f"[TeamsAdapter] Workflow webhook reply failed (HTTP {resp.status_code})")
+                return False
+            return True
+        except Exception as exc:
+            logger.warning(f"[TeamsAdapter] Failed sending Teams workflow webhook reply: {redact_secrets(str(exc))}")
+            return False
+        finally:
+            if not self.client_factory:
+                own_client.close()
+
     def send_reply(
         self,
         thread_id: Optional[str],
         text: str,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """Send a sanitized plain-text Activity back to the Teams conversation thread."""
+        """
+        Send a sanitized plain-text Activity via Bot Connector when Azure Bot credentials exist,
+        or fall back to `TEAMS_CHANNEL_WEBHOOK_URL` (Teams Workflows Incoming Webhook) for async
+        channel updates in Outgoing Webhook mode.
+        """
         safe_text = sanitize_channel_reply(text)
         if not safe_text:
-            return False
-        if not (self.app_id and self.app_secret):
-            logger.info(
-                "[TeamsAdapter] Outbound reply skipped: TEAMS_APP_ID / TEAMS_APP_SECRET not configured (see docs/TEAMS_SETUP.md)."
-            )
             return False
 
         meta = metadata or {}
         service_url = str(meta.get("service_url") or "").strip().rstrip("/")
         conv_id = str(meta.get("conversation_id") or thread_id or "").strip()
-        if not service_url or not conv_id:
-            return False
 
-        parsed = urlparse(service_url)
-        if parsed.scheme not in ("https", "http"):
-            return False
-
-        own_client = self.client_factory() if self.client_factory else httpx.Client(timeout=15.0)
-        try:
-            access_token = self._acquire_access_token(own_client)
-            activity_payload: Dict[str, Any] = {
-                "type": "message",
-                "text": safe_text,
-            }
-            if meta.get("reply_to_id"):
-                activity_payload["replyToId"] = str(meta["reply_to_id"])
-
-            post_url = f"{service_url}/v3/conversations/{conv_id}/activities"
-            resp = retry_with_backoff(
-                lambda: own_client.post(
-                    post_url,
-                    headers={"Authorization": f"Bearer {access_token}"},
-                    json=activity_payload,
-                ),
-                max_attempts=3,
-                base_delay=0.3,
-            )
-            if resp.status_code not in (200, 201, 202):
-                logger.warning(f"[TeamsAdapter] Reply failed (HTTP {resp.status_code})")
+        if self.app_id and self.app_secret and service_url and conv_id:
+            parsed = urlparse(service_url)
+            if parsed.scheme not in ("https", "http"):
                 return False
-            reply_id = (resp.json() or {}).get("id")
-            if reply_id and isinstance(metadata, dict):
-                metadata["last_reply_message_id"] = str(reply_id)
+
+            own_client = self.client_factory() if self.client_factory else httpx.Client(timeout=15.0)
+            try:
+                access_token = self._acquire_access_token(own_client)
+                activity_payload: Dict[str, Any] = {
+                    "type": "message",
+                    "text": safe_text,
+                }
+                if meta.get("reply_to_id"):
+                    activity_payload["replyToId"] = str(meta["reply_to_id"])
+
+                post_url = f"{service_url}/v3/conversations/{conv_id}/activities"
+                resp = retry_with_backoff(
+                    lambda: own_client.post(
+                        post_url,
+                        headers={"Authorization": f"Bearer {access_token}"},
+                        json=activity_payload,
+                    ),
+                    max_attempts=3,
+                    base_delay=0.3,
+                )
+                if resp.status_code not in (200, 201, 202):
+                    logger.warning(f"[TeamsAdapter] Reply failed (HTTP {resp.status_code})")
+                    return False
+                reply_id = (resp.json() or {}).get("id")
+                if reply_id and isinstance(metadata, dict):
+                    metadata["last_reply_message_id"] = str(reply_id)
+                return True
+            except Exception as exc:
+                logger.warning(f"[TeamsAdapter] Failed sending Teams reply: {redact_secrets(str(exc))}")
+                return False
+            finally:
+                if not self.client_factory:
+                    own_client.close()
+
+        if self._send_workflow_webhook_reply(safe_text, metadata=meta):
             return True
-        except Exception as exc:
-            logger.warning(f"[TeamsAdapter] Failed sending Teams reply: {redact_secrets(str(exc))}")
-            return False
-        finally:
-            if not self.client_factory:
-                own_client.close()
+
+        if not (self.app_id and self.app_secret):
+            logger.info(
+                "[TeamsAdapter] Outbound reply skipped: neither TEAMS_APP_ID/SECRET nor TEAMS_CHANNEL_WEBHOOK_URL configured."
+            )
+        return False
 
 
 # Backwards-compatible alias for existing imports (`from backend.support.channels.teams import TeamsAdapterStub`)

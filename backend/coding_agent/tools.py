@@ -122,9 +122,9 @@ class AllowlistedCodingTools:
         self._record_audit("read_file", [rel_posix], f"OK ({len(safe_content)} chars)")
         return safe_content
 
-    def search_code(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
+    def search_code(self, query: str, top_k: int = 5, code_only: bool = True) -> List[Dict[str, Any]]:
         """
-        Query Phase 1 Codebase RAG when indexed for this project,
+        Query Phase 1 Codebase RAG when indexed for this project (preferring source code over docs),
         plus safe lexical search over non-secret text files inside workspace_root.
         """
         results: List[Dict[str, Any]] = []
@@ -132,13 +132,23 @@ class AllowlistedCodingTools:
         if not clean_q:
             return results
 
+        from project_init.retriever import is_code_file_path
+
         try:
             from project_init.retriever import search_codebase
-            rag_hits = search_codebase(project=self.project_cfg.name, query=clean_q, top_k=top_k)
+            rag_hits = search_codebase(
+                project=self.project_cfg.name,
+                query=clean_q,
+                top_k=top_k,
+                code_only=code_only,
+            )
             for item in rag_hits:
+                fp = dual_redact_secrets(str(item.get("file_path") or ""))
+                if code_only and not is_code_file_path(fp):
+                    continue
                 results.append(
                     {
-                        "file_path": dual_redact_secrets(str(item.get("file_path") or "")),
+                        "file_path": fp,
                         "start_line": int(item.get("start_line") or 1),
                         "end_line": int(item.get("end_line") or 1),
                         "symbol_name": dual_redact_secrets(str(item.get("symbol_name") or "")),
@@ -152,6 +162,7 @@ class AllowlistedCodingTools:
         if not results:
             # Lexical fallback inside workspace for isolated/unindexed practice repositories.
             tokens = [t.lower() for t in clean_q.replace("/", " ").split() if len(t) >= 3]
+            fallback_docs: List[Dict[str, Any]] = []
             for file_path in sorted(self.workspace_root.rglob("*")):
                 if not file_path.is_file():
                     continue
@@ -168,16 +179,20 @@ class AllowlistedCodingTools:
                 score = sum(1 for tok in tokens if tok in low or tok in rel_posix.lower())
                 if score > 0:
                     lines = text.splitlines()
-                    results.append(
-                        {
-                            "file_path": rel_posix,
-                            "start_line": 1,
-                            "end_line": min(len(lines), 40),
-                            "symbol_name": "",
-                            "snippet": dual_redact_secrets("\n".join(lines[:40])),
-                            "score": float(score),
-                        }
-                    )
+                    hit = {
+                        "file_path": rel_posix,
+                        "start_line": 1,
+                        "end_line": min(len(lines), 40),
+                        "symbol_name": "",
+                        "snippet": dual_redact_secrets("\n".join(lines[:40])),
+                        "score": float(score),
+                    }
+                    if code_only and not is_code_file_path(rel_posix):
+                        fallback_docs.append(hit)
+                    else:
+                        results.append(hit)
+            if not results and fallback_docs:
+                results = fallback_docs
             results.sort(key=lambda r: r["score"], reverse=True)
             results = results[:top_k]
 

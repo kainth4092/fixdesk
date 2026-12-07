@@ -843,3 +843,56 @@ def test_postgres_store_sql_isolation_and_cli_roundtrip(fixture_repo, monkeypatc
     )
     listed = json.loads(proc.stdout)
     assert any(item["name"] == "fixdesk" for item in listed)
+
+
+def test_code_only_retrieval_prefers_source_files_over_markdown_docs(fixture_repo):
+    """Prove `code_only=True` skips README.md/txt prose when source code matches, while `code_only=False` keeps docs."""
+    from backend.agent.support_rag import retrieve_code_context_for_ticket
+
+    store = InMemoryCodeStore()
+    index_project(
+        "demo-orders",
+        config_path=fixture_repo["config"],
+        incremental=False,
+        store=store,
+        embedder=_make_fake_embed_batch,
+    )
+
+    docs_included = search_codebase(
+        "demo-orders",
+        "Orders Service lifecycle README",
+        top_k=5,
+        config_path=fixture_repo["config"],
+        store=store,
+        embedder=lambda q: _make_fake_embed_batch([q])[0],
+        code_only=False,
+    )
+    assert any(h["file_path"] == "README.md" for h in docs_included)
+
+    code_only_hits = search_codebase(
+        "demo-orders",
+        "Orders Service lifecycle",
+        top_k=5,
+        config_path=fixture_repo["config"],
+        store=store,
+        embedder=lambda q: _make_fake_embed_batch([q])[0],
+        code_only=True,
+    )
+    assert code_only_hits
+    assert all(not h["file_path"].endswith((".md", ".txt")) for h in code_only_hits)
+
+    # Support specialist triage for code bugs requests code_only=True while question_agent keeps docs
+    linked_bug, _ = retrieve_code_context_for_ticket(
+        "Orders Service lifecycle bug",
+        target_project="demo-orders",
+        agent_role="backend_api_agent",
+        top_k=4,
+        search_fn=lambda **kw: search_codebase(
+            config_path=fixture_repo["config"],
+            store=store,
+            embedder=lambda q: _make_fake_embed_batch([q])[0],
+            **kw,
+        ),
+    )
+    assert linked_bug
+    assert all(not c["file_path"].endswith((".md", ".txt")) for c in linked_bug)

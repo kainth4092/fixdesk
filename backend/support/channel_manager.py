@@ -92,6 +92,17 @@ class ChannelManager:
             st["configured"] = configured
             st["allowlist_count"] = allow_count
             if channel_id == "teams":
+                has_bot = bool(getattr(adapter, "app_id", "") and getattr(adapter, "app_secret", ""))
+                has_hmac = bool(getattr(adapter, "webhook_hmac_secret", ""))
+                has_wf = bool(getattr(adapter, "channel_webhook_url", "") or os.environ.get("TEAMS_CHANNEL_WEBHOOK_MAP_JSON", "").strip())
+                if has_bot:
+                    st["mode"] = "M365 Agents Webhook"
+                elif has_hmac and has_wf:
+                    st["mode"] = "Outgoing + Workflow Async"
+                elif has_hmac:
+                    st["mode"] = "Outgoing Webhook"
+                else:
+                    st["mode"] = "M365 Agents Webhook"
                 if not configured:
                     st["status"] = "not_configured"
                     st["error_reason"] = "Disabled until Teams credentials exist in .env (see docs/TEAMS_SETUP.md)."

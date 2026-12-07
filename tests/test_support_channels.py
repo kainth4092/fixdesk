@@ -382,6 +382,14 @@ def test_channel_manager_skips_unconfigured_and_api_endpoints(monkeypatch, opera
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("IMAP_HOST", raising=False)
     monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    for k in (
+        "TEAMS_APP_ID",
+        "TEAMS_APP_SECRET",
+        "TEAMS_WEBHOOK_HMAC_SECRET",
+        "CONNECTIONS__SERVICE_CONNECTION__SETTINGS__CLIENTID",
+        "CONNECTIONS__SERVICE_CONNECTION__SETTINGS__CLIENTSECRET",
+    ):
+        monkeypatch.delenv(k, raising=False)
 
     mgr = ChannelManager()
     mgr.start_all()

@@ -271,6 +271,7 @@ def test_teams_disabled_when_unconfigured_and_jwt_hmac_verified(monkeypatch):
     # Outgoing Webhook HMAC verification + HTTP endpoint test + replay defense
     hmac_secret_b64 = base64.b64encode(b"teams-shared-hmac-secret-bytes-32").decode("ascii")
     monkeypatch.setenv("TEAMS_WEBHOOK_HMAC_SECRET", hmac_secret_b64)
+    monkeypatch.setenv("TEAMS_OUTGOING_WAIT_SECONDS", "20")
     raw_bytes = json.dumps(payload).encode("utf-8")
     sig_b64 = base64.b64encode(
         hmac.new(base64.b64decode(hmac_secret_b64), raw_bytes, hashlib.sha256).digest()
@@ -301,6 +302,105 @@ def test_teams_disabled_when_unconfigured_and_jwt_hmac_verified(monkeypatch):
     )
     assert r_bad_hmac.status_code == 401
     _cleanup_ticket(tid)
+
+
+def test_teams_workflow_webhook_ssrf_guard_and_async_timeout_fallback(monkeypatch):
+    from backend.support.channels.teams import validate_teams_workflow_webhook_url
+    from backend.support.security import redact_secrets
+
+    ensure_support_channel_columns(force=True)
+    client = TestClient(app)
+
+    # 1. Reject insecure / SSRF webhook targets cleanly
+    for bad_url in (
+        "http://prod-01.westus.logic.azure.com/workflows/abc",
+        "https://localhost/webhook",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.5/hook",
+    ):
+        with pytest.raises(ValueError):
+            validate_teams_workflow_webhook_url(bad_url)
+
+    assert "secretSigValue123456" not in redact_secrets(
+        "https://prod-01.westus.logic.azure.com/workflows/x?api-version=1&sig=secretSigValue123456"
+    )
+
+    # 2. Workflow Incoming Webhook fallback works in Outgoing Webhook mode without TEAMS_APP_ID
+    for k in ("TEAMS_APP_ID", "TEAMS_APP_SECRET", "TEAMS_TENANT_ID", "TEAMS_ALLOWED_TENANTS"):
+        monkeypatch.delenv(k, raising=False)
+    hmac_secret_b64 = base64.b64encode(b"teams-async-workflow-secret-key32").decode("ascii")
+    wf_url = "https://prod-01.westus.logic.azure.com/workflows/test-wf/triggers/manual/paths/invoke?sig=abc1234567890xyz"
+    monkeypatch.setenv("TEAMS_WEBHOOK_HMAC_SECRET", hmac_secret_b64)
+    monkeypatch.setenv("TEAMS_CHANNEL_WEBHOOK_URL", wf_url)
+    monkeypatch.setenv("TEAMS_ALLOWED_CHANNELS", "19:wf-chan@thread.tacv2")
+    monkeypatch.setenv("TEAMS_ALLOWED_USERS", "*")
+
+    posted_cards = []
+
+    def _wf_handler(req: httpx.Request) -> httpx.Response:
+        posted_cards.append((str(req.url), json.loads(req.content.decode("utf-8"))))
+        return httpx.Response(202, json={"accepted": True})
+
+    wf_adapter = TeamsAdapter(client_factory=lambda: httpx.Client(transport=httpx.MockTransport(_wf_handler)))
+    assert wf_adapter.send_reply(
+        "19:wf-chan@thread.tacv2;messageid=101",
+        "PR #42 ready for review.\nSELECT * FROM sales;",
+        metadata={"channel_id": "19:wf-chan@thread.tacv2"},
+    ) is True
+    assert len(posted_cards) == 1
+    assert posted_cards[0][1]["type"] == "message"
+    assert posted_cards[0][1]["attachments"][0]["contentType"] == "application/vnd.microsoft.card.adaptive"
+    assert "SELECT *" not in posted_cards[0][1]["text"]
+
+    # 3. Slow ingestion exceeds TEAMS_OUTGOING_WAIT_SECONDS -> immediate HTTP 200 PROCESSING ACK + async callback
+    dispatched_async = []
+
+    def _slow_ingest(norm, enforce_allowlist=True, adapter=None, notify_on_channel=True):
+        time.sleep(0.2)
+        return {
+            "id": "tick_async_wf_1",
+            "status": "investigating",
+            "target_project": "fixdesk",
+            "routed_agent": "backend_api_agent",
+            "suspected_area": "backend/main.py",
+            "channel": "teams",
+            "channel_metadata": {"channel_id": "19:wf-chan@thread.tacv2"},
+        }
+
+    import backend.support.service as svc_mod
+    monkeypatch.setattr(svc_mod, "ingest_channel_message", _slow_ingest)
+    monkeypatch.setattr(
+        svc_mod,
+        "_dispatch_channel_reply",
+        lambda tkt, text, adapter=None: dispatched_async.append((tkt["id"], text)) or True,
+    )
+    monkeypatch.setenv("TEAMS_OUTGOING_WAIT_SECONDS", "0.05")
+
+    async_payload = {
+        "id": f"teams-async-{uuid.uuid4().hex[:8]}",
+        "type": "message",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "text": "<at>FixDesk</at> fixdesk async slow check",
+        "from": {"id": "29:u1", "aadObjectId": "u1", "name": "Kanish"},
+        "conversation": {"id": "19:wf-chan@thread.tacv2;messageid=999"},
+        "channelData": {"channel": {"id": "19:wf-chan@thread.tacv2"}},
+    }
+    raw_async = json.dumps(async_payload).encode("utf-8")
+    sig_async = base64.b64encode(
+        hmac.new(base64.b64decode(hmac_secret_b64), raw_async, hashlib.sha256).digest()
+    ).decode("ascii")
+
+    r_async = client.post(
+        "/api/teams/messages",
+        content=raw_async,
+        headers={"Authorization": f"HMAC {sig_async}", "Content-Type": "application/json"},
+    )
+    assert r_async.status_code == 200, r_async.text
+    assert r_async.json()["status"] == "PROCESSING"
+    assert r_async.json()["type"] == "message"
+    time.sleep(0.35)
+    assert len(dispatched_async) == 1
+    assert dispatched_async[0][0] == "tick_async_wf_1"
 
 
 # =============================================================================
@@ -764,3 +864,135 @@ def test_hardening_logs_readiness_dlq_killswitch_budget_and_backoff(monkeypatch,
     assert client.post("/ops/kill-switch", json={"enabled": False}, headers=a_csrf).status_code == 200
     _cleanup_ticket(retried_ticket_id)
     _cleanup_dlq(dlq_item["id"])
+
+
+def test_background_agent_jobs_dedup_auth_and_error_handling(monkeypatch):
+    from backend.hardening import reset_background_jobs
+    import backend.support.service as svc
+
+    ensure_support_channel_columns(force=True)
+    reset_background_jobs()
+    api_rate_limiter.reset()
+    login_rate_limiter.reset()
+
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_PASSWORD_HASH", hash_password("Admin!PassJob1"))
+    monkeypatch.setenv("VIEWER_USERNAME", "viewer")
+    monkeypatch.setenv("VIEWER_PASSWORD_HASH", hash_password("Viewer!PassJob1"))
+    monkeypatch.setenv("SESSION_SECRET", "phase5-bg-jobs-secret-session-key")
+    monkeypatch.setenv("API_RATE_LIMIT_PER_MINUTE", "100")
+
+    ticket_id = f"tick_bg_{uuid.uuid4().hex[:8]}"
+    conn = get_db_connection(readonly=False)
+    try:
+        conn.autocommit = True
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO support_tickets (id, client_name, client_email, channel, message, status, target_project)
+            VALUES (%s, 'tester', 'tester@fixdesk.local', 'simulated', 'BG job test ticket', 'investigating', 'fixdesk');
+            """,
+            (ticket_id,),
+        )
+        cur.close()
+    finally:
+        conn.close()
+
+    try:
+        anon_client = TestClient(app)
+        assert anon_client.get("/ops/jobs").status_code == 401
+        assert anon_client.get("/ops/jobs/job_missing").status_code == 401
+
+        client = TestClient(app)
+        a_csrf = _login_role(client, "admin", "Admin!PassJob1")
+
+        # 1. Unknown ticket & Kill Switch fail synchronously before enqueueing
+        assert client.post(
+            "/support/tickets/tick_missing/coding-agent?async_job=true",
+            json={},
+            headers=a_csrf,
+        ).status_code == 400
+        assert client.post("/ops/kill-switch", json={"enabled": True, "reason": "freeze"}, headers=a_csrf).status_code == 200
+        assert client.post(
+            f"/support/tickets/{ticket_id}/coding-agent?async_job=true",
+            json={},
+            headers=a_csrf,
+        ).status_code == 503
+        assert client.post(
+            f"/support/tickets/{ticket_id}/verify?async_job=true",
+            headers=a_csrf,
+        ).status_code == 503
+        assert client.post("/ops/kill-switch", json={"enabled": False}, headers=a_csrf).status_code == 200
+
+        # 2. Coding Agent background job queueing, deduplication, and completion
+        gate = __import__("threading").Event()
+        calls = []
+
+        def _fake_coding_agent(tid, **kwargs):
+            calls.append((tid, kwargs.get("operator_name")))
+            gate.wait(timeout=2.0)
+            return {
+                "coding_agent_run": {"status": "pr_opened", "pr_number": 77, "pr_url": "https://github.com/org/repo/pull/77"},
+                "verification_report": {"passed": True, "one_line_summary": "Checks passed"},
+                "ticket": {"id": tid, "status": "fix_ready"},
+            }
+
+        monkeypatch.setattr(svc, "trigger_coding_agent_for_ticket", _fake_coding_agent)
+
+        r1 = client.post(f"/support/tickets/{ticket_id}/coding-agent?async_job=true", json={}, headers=a_csrf)
+        assert r1.status_code == 202, r1.text
+        j1 = r1.json()
+        assert j1["deduplicated"] is False
+        job_id = j1["job_id"]
+
+        # Concurrent repeat triggers deduplication and does not spawn a second run
+        r2 = client.post(f"/support/tickets/{ticket_id}/coding-agent?async_job=true", json={}, headers=a_csrf)
+        assert r2.status_code == 202
+        assert r2.json()["job_id"] == job_id
+        assert r2.json()["deduplicated"] is True
+
+        gate.set()
+        final_job = None
+        for _ in range(40):
+            poll = client.get(f"/ops/jobs/{job_id}")
+            assert poll.status_code == 200
+            final_job = poll.json()["job"]
+            if final_job["status"] in {"completed", "failed"}:
+                break
+            time.sleep(0.05)
+
+        assert final_job is not None and final_job["status"] == "completed"
+        assert final_job["result"]["coding_agent_run"]["pr_number"] == 77
+        assert final_job["result"]["ticket"]["status"] == "fix_ready"
+        assert len(calls) == 1
+
+        # 3. Signed-in viewer can read /ops/jobs*, unknown job -> 404
+        viewer_client = TestClient(app)
+        _login_role(viewer_client, "viewer", "Viewer!PassJob1")
+        list_res = viewer_client.get(f"/ops/jobs?ticket_id={ticket_id}&kind=coding_agent")
+        assert list_res.status_code == 200
+        assert any(j["job_id"] == job_id for j in list_res.json()["jobs"])
+        assert viewer_client.get("/ops/jobs/job_unknown_123").status_code == 404
+
+        # 4. Failed verification job redacts secrets in error output
+        def _failing_verify(tid, **kwargs):
+            raise RuntimeError("Upstream token gsk_supersecretvalue123456 failed")
+
+        monkeypatch.setattr(svc, "run_ticket_verification", _failing_verify)
+        rv = client.post(f"/support/tickets/{ticket_id}/verify?async_job=true", headers=a_csrf)
+        assert rv.status_code == 202
+        v_job_id = rv.json()["job_id"]
+        v_final = None
+        for _ in range(40):
+            poll_v = client.get(f"/ops/jobs/{v_job_id}")
+            v_final = poll_v.json()["job"]
+            if v_final["status"] in {"completed", "failed"}:
+                break
+            time.sleep(0.05)
+
+        assert v_final is not None and v_final["status"] == "failed"
+        assert "gsk_supersecret" not in (v_final.get("error") or "")
+        assert "[REDACTED_GROQ_KEY]" in (v_final.get("error") or "")
+    finally:
+        reset_background_jobs()
+        _cleanup_ticket(ticket_id)

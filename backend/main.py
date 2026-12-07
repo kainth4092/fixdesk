@@ -18,7 +18,7 @@ from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field
 from fastapi import FastAPI, HTTPException, Request, Response, status, UploadFile, File, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from dotenv import load_dotenv
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -34,6 +34,7 @@ from backend.auth import (
     clear_session_cookie,
     get_auth_config,
     get_optional_operator,
+    require_operator,
     require_operator_csrf,
     require_role,
 )
@@ -50,9 +51,12 @@ from backend.hardening import (
     check_and_record_webhook_delivery,
     configure_structured_logging,
     enqueue_dead_letter,
+    get_background_job,
     get_kill_switch_state,
+    list_background_jobs,
     list_dead_letters,
     set_kill_switch_state,
+    submit_background_agent_job,
     update_dead_letter,
 )
 from backend.rag.retrieval import list_indexed_sources, get_db_connection
@@ -717,6 +721,31 @@ def dismiss_dlq_endpoint(
     return {"status": "SUCCESS", "operator": operator.username, "dlq": updated}
 
 
+@app.get("/ops/jobs", status_code=status.HTTP_200_OK)
+def list_ops_jobs_endpoint(
+    ticket_id: Optional[str] = None,
+    kind: Optional[str] = None,
+    limit: int = 50,
+    _operator: OperatorSession = Depends(require_operator),
+):
+    """List background Coding Agent / Verification jobs (Authenticated Operator only)."""
+    jobs = list_background_jobs(ticket_id=ticket_id, kind=kind, limit=limit)
+    active_count = sum(1 for j in jobs if j.get("status") in {"queued", "running"})
+    return {"status": "SUCCESS", "jobs": jobs, "active_count": active_count}
+
+
+@app.get("/ops/jobs/{job_id}", status_code=status.HTTP_200_OK)
+def get_ops_job_endpoint(
+    job_id: str,
+    _operator: OperatorSession = Depends(require_operator),
+):
+    """Return status and result of a background agent job (Authenticated Operator only)."""
+    job = get_background_job(job_id)
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Job '{job_id}' not found.")
+    return {"status": "SUCCESS", "job": job}
+
+
 @app.get("/support/channels", status_code=status.HTTP_200_OK)
 def list_support_channels_endpoint():
     """Returns live connection status, mode, error reason, and last activity per support channel."""
@@ -843,20 +872,59 @@ def get_ticket_verification_endpoint(ticket_id: str):
     report = load_verification_report(ticket_id) or ticket.get("verification_report") or {}
     return {"ticket_id": ticket_id, "verification_report": report}
 
+def _enqueue_ticket_agent_job(
+    kind: str,
+    ticket_id: str,
+    worker_fn,
+    operator: OperatorSession,
+) -> JSONResponse:
+    """Validate Kill Switch & ticket eligibility upfront, then enqueue a background agent job."""
+    from backend.support.service import get_support_ticket
+
+    assert_agents_not_paused()
+    ticket = get_support_ticket(ticket_id)
+    if not ticket:
+        raise ValueError(f"Ticket '{ticket_id}' not found.")
+    if ticket.get("is_flagged"):
+        raise PermissionError(f"Flagged security tickets cannot run {kind}.")
+
+    job, created = submit_background_agent_job(
+        kind,
+        ticket_id,
+        worker_fn,
+        operator_name=operator.username,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "status": job["status"],
+            "job_id": job["job_id"],
+            "deduplicated": not created,
+            "job": job,
+        },
+    )
+
+
 @app.post("/support/tickets/{ticket_id}/verify", status_code=status.HTTP_200_OK)
 def verify_support_ticket_endpoint(
     ticket_id: str,
+    async_job: bool = False,
     operator: OperatorSession = Depends(require_role("reviewer", "admin")),
 ):
     """Trigger Playwright/API verification on a ticket (Reviewer/Admin + CSRF only)."""
     try:
         from backend.support.service import run_ticket_verification
 
-        out = run_ticket_verification(ticket_id, operator_name=operator.username)
-        return {
-            "status": "PASS" if (out.get("verification_report") or {}).get("passed") else "FAIL",
-            **out,
-        }
+        def _execute():
+            out = run_ticket_verification(ticket_id, operator_name=operator.username)
+            return {
+                "status": "PASS" if (out.get("verification_report") or {}).get("passed") else "FAIL",
+                **out,
+            }
+
+        if async_job:
+            return _enqueue_ticket_agent_job("verification", ticket_id, _execute, operator)
+        return _execute()
     except KillSwitchActiveError as kse:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(kse))
     except ValueError as ve:
@@ -939,6 +1007,7 @@ def reject_support_ticket_endpoint(
 def run_coding_agent_endpoint(
     ticket_id: str,
     payload: CodingAgentRunRequest = None,
+    async_job: bool = False,
     operator: OperatorSession = Depends(require_role("reviewer", "admin")),
 ):
     """Triggers Phase 3 Coding Agent + Phase 4 Verification (Reviewer or Admin + CSRF ONLY)."""
@@ -946,20 +1015,26 @@ def run_coding_agent_endpoint(
         from backend.support.service import trigger_coding_agent_for_ticket
         allow_prot = payload.allow_protected_paths if payload else False
         adapter_name = payload.adapter_name if payload else None
-        out = trigger_coding_agent_for_ticket(
-            ticket_id,
-            allow_protected_paths=allow_prot,
-            adapter_name=adapter_name,
-            operator_name=operator.username,
-            operator_role=operator.role,
-        )
-        run_data = out.get("coding_agent_run") or {}
-        return {
-            "status": run_data.get("status", "SUCCESS"),
-            "coding_agent_run": run_data,
-            "verification_report": out.get("verification_report"),
-            "ticket": out.get("ticket"),
-        }
+
+        def _execute():
+            out = trigger_coding_agent_for_ticket(
+                ticket_id,
+                allow_protected_paths=allow_prot,
+                adapter_name=adapter_name,
+                operator_name=operator.username,
+                operator_role=operator.role,
+            )
+            run_data = out.get("coding_agent_run") or {}
+            return {
+                "status": run_data.get("status", "SUCCESS"),
+                "coding_agent_run": run_data,
+                "verification_report": out.get("verification_report"),
+                "ticket": out.get("ticket"),
+            }
+
+        if async_job:
+            return _enqueue_ticket_agent_job("coding_agent", ticket_id, _execute, operator)
+        return _execute()
     except KillSwitchActiveError as kse:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(kse))
     except ValueError as ve:
@@ -1037,6 +1112,11 @@ async def teams_webhook_endpoint(request: Request):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(rpe))
 
     try:
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+        import threading
+
+        from backend.support.service import _dispatch_channel_reply
+
         norm = adapter.parse_incoming(payload)
         if not norm.text:
             return {
@@ -1045,28 +1125,99 @@ async def teams_webhook_endpoint(request: Request):
                 "status": "ignored",
                 "reason": "empty_activity_text",
             }
-        # Outgoing Webhooks rely on the synchronous HTTP response body for channel replies
+
+        def _format_teams_reply(tkt: Dict[str, Any]) -> str:
+            area = (tkt.get("suspected_area") or "Queued for investigation in FixDesk UI.")[:280]
+            return redact_secrets(
+                f"FixDesk Ticket {tkt.get('id')} [{tkt.get('status')}] "
+                f"(project: {tkt.get('target_project') or 'fixdesk'}, "
+                f"agent: {tkt.get('routed_agent') or 'triage'}): {area}"
+            )
+
         is_hmac_mode = (auth_info or {}).get("mode") == "hmac"
-        ticket = ingest_channel_message(
-            norm,
-            enforce_allowlist=True,
-            adapter=adapter,
-            notify_on_channel=not is_hmac_mode,
+        sync_only = (
+            os.environ.get("TEAMS_SYNC_INGEST", "").strip().lower() in ("1", "true", "yes")
+            or (os.environ.get("TESTING") == "1" and "TEAMS_OUTGOING_WAIT_SECONDS" not in os.environ)
         )
-        reply_summary = (
-            f"FixDesk Ticket {ticket.get('id')} [{ticket.get('status')}] "
-            f"(project: {ticket.get('target_project') or 'fixdesk'}, "
-            f"agent: {ticket.get('routed_agent') or 'triage'}): "
-            f"{(ticket.get('suspected_area') or 'Queued for investigation in FixDesk UI.')[:280]}"
-        )
-        return {
-            "type": "message",
-            "text": redact_secrets(reply_summary),
-            "status": "SUCCESS",
-            "ticket_id": ticket.get("id"),
-            "ticket_status": ticket.get("status"),
-            "ticket": ticket,
-        }
+
+        if not is_hmac_mode or sync_only:
+            ticket = ingest_channel_message(
+                norm,
+                enforce_allowlist=True,
+                adapter=adapter,
+                notify_on_channel=not is_hmac_mode,
+            )
+            return {
+                "type": "message",
+                "text": _format_teams_reply(ticket),
+                "status": "SUCCESS",
+                "ticket_id": ticket.get("id"),
+                "ticket_status": ticket.get("status"),
+                "ticket": ticket,
+            }
+
+        # Outgoing Webhooks enforce a ~5s HTTP timeout: wait briefly for a fast answer,
+        # then return HTTP 200 ACK and push the finished result via TEAMS_CHANNEL_WEBHOOK_URL.
+        if not adapter.is_sender_allowed(norm):
+            raise ChannelPermissionError("Sender or channel is not allowlisted for Teams.")
+
+        try:
+            wait_secs = min(4.2, max(0.05, float(os.environ.get("TEAMS_OUTGOING_WAIT_SECONDS", "3.5"))))
+        except ValueError:
+            wait_secs = 3.5
+
+        timed_out = threading.Event()
+        executor = ThreadPoolExecutor(max_workers=1)
+
+        def _bg_ingest() -> Dict[str, Any]:
+            try:
+                tkt = ingest_channel_message(
+                    norm,
+                    enforce_allowlist=True,
+                    adapter=adapter,
+                    notify_on_channel=False,
+                )
+                if timed_out.is_set() and tkt:
+                    _dispatch_channel_reply(tkt, _format_teams_reply(tkt), adapter=adapter)
+                return tkt
+            except Exception as bg_exc:
+                if timed_out.is_set():
+                    enqueue_dead_letter(
+                        channel="teams",
+                        payload=payload,
+                        error_message=redact_secrets(str(bg_exc)),
+                        external_message_id=delivery_id or None,
+                    )
+                raise
+
+        fut = executor.submit(_bg_ingest)
+        try:
+            ticket = fut.result(timeout=wait_secs)
+            executor.shutdown(wait=False)
+            return {
+                "type": "message",
+                "text": _format_teams_reply(ticket),
+                "status": "SUCCESS",
+                "ticket_id": ticket.get("id"),
+                "ticket_status": ticket.get("status"),
+                "ticket": ticket,
+            }
+        except FuturesTimeoutError:
+            timed_out.set()
+            executor.shutdown(wait=False)
+            return {
+                "type": "message",
+                "text": (
+                    "FixDesk received your message and is investigating in the background. "
+                    "Updates will appear in FixDesk Support Desk"
+                    + (
+                        " and post back to this channel shortly."
+                        if adapter.channel_webhook_url or adapter._env("TEAMS_CHANNEL_WEBHOOK_MAP_JSON")
+                        else "."
+                    )
+                ),
+                "status": "PROCESSING",
+            }
     except ChannelPermissionError as cpe:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(cpe))
     except RateLimitExceededError as rle:

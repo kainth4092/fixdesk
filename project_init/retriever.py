@@ -15,6 +15,22 @@ from project_init.security import classify_file, load_gitignore_spec, redact_sec
 from project_init.store import PostgresCodeStore
 
 
+_DOC_ONLY_EXTENSIONS = {".md", ".markdown", ".txt", ".rst"}
+
+
+def is_code_file_path(rel_path: str) -> bool:
+    """Return True when `rel_path` points to source/config code rather than prose documentation."""
+    p = str(rel_path or "").strip().lower().replace("\\", "/")
+    if not p:
+        return False
+    ext = Path(p).suffix.lower()
+    if ext in _DOC_ONLY_EXTENSIONS:
+        return False
+    if p.startswith("docs/") and ext in ("", *_DOC_ONLY_EXTENSIONS):
+        return False
+    return True
+
+
 def _rerank_chunks(query: str, candidates: List[Dict[str, Any]], top_k: int) -> List[Dict[str, Any]]:
     """Rerank hybrid search candidates using exact symbol/path/keyword alignment."""
     tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9_]{2,}", query)]
@@ -84,10 +100,13 @@ def search_codebase(
     config_path: Optional[str] = None,
     store: Optional[Any] = None,
     embedder: Optional[Callable[[str], List[float]]] = None,
+    code_only: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Hybrid search returning ranked snippets bounded strictly inside the project root
     and excluding any file matching the sensitive-file skip policy.
+    When `code_only=True`, prefers source/config files over Markdown/prose documentation
+    (falling back to docs only if no source files match).
     """
     from backend.cloud.config import cloud_allowed_scope
     from backend.cloud.factories import get_code_store
@@ -101,10 +120,12 @@ def search_codebase(
     with cloud_allowed_scope(cfg.cloud_index_allowed):
         q_vec = embed_fn(query)
 
-    raw_candidates = active_store.search_hybrid(project, query, q_vec, limit=max(top_k * 2, 12))
-    reranked = _rerank_chunks(query, raw_candidates, top_k=top_k * 2)
+    fetch_limit = max(top_k * 5, 24) if code_only else max(top_k * 2, 12)
+    raw_candidates = active_store.search_hybrid(project, query, q_vec, limit=fetch_limit)
+    reranked = _rerank_chunks(query, raw_candidates, top_k=fetch_limit)
 
-    safe_results: List[Dict[str, Any]] = []
+    code_results: List[Dict[str, Any]] = []
+    doc_results: List[Dict[str, Any]] = []
     for item in reranked:
         rel_path = str(item.get("file_path", ""))
         try:
@@ -124,25 +145,29 @@ def search_codebase(
 
         lines = str(item.get("content", "")).splitlines()
         snippet = redact_secrets("\n".join(lines[:24]))
-        safe_results.append(
-            {
-                "file_path": rel_path,
-                "start_line": int(item["start_line"]),
-                "end_line": int(item["end_line"]),
-                "symbol_name": str(item.get("symbol_name", "")),
-                "chunk_kind": str(item.get("chunk_kind", "")),
-                "language": str(item.get("language", "")),
-                "commit_hash": str(item.get("commit_hash", "")),
-                "summary": redact_secrets(str(item.get("summary", ""))),
-                "snippet": snippet,
-                "citation": f"{rel_path}:{item['start_line']}-{item['end_line']}",
-                "score": float(item.get("score", 0.0)),
-            }
-        )
-        if len(safe_results) >= top_k:
-            break
+        entry = {
+            "file_path": rel_path,
+            "start_line": int(item["start_line"]),
+            "end_line": int(item["end_line"]),
+            "symbol_name": str(item.get("symbol_name", "")),
+            "chunk_kind": str(item.get("chunk_kind", "")),
+            "language": str(item.get("language", "")),
+            "commit_hash": str(item.get("commit_hash", "")),
+            "summary": redact_secrets(str(item.get("summary", ""))),
+            "snippet": snippet,
+            "citation": f"{rel_path}:{item['start_line']}-{item['end_line']}",
+            "score": float(item.get("score", 0.0)),
+        }
+        if code_only and not is_code_file_path(rel_path):
+            doc_results.append(entry)
+        else:
+            code_results.append(entry)
+            if len(code_results) >= top_k:
+                break
 
-    return safe_results
+    if code_only:
+        return code_results[:top_k] if code_results else doc_results[:top_k]
+    return code_results[:top_k]
 
 
 def ask_codebase(

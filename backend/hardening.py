@@ -107,9 +107,24 @@ def configure_structured_logging(force_json: Optional[bool] = None) -> None:
 
 
 def is_rate_limit_error(exc: BaseException) -> bool:
-    """Detect HTTP 429 / Quota / ResourceExhausted errors across Gemini & GitHub SDKs."""
+    """Detect HTTP 429 / Quota / High-Demand / ResourceExhausted errors across Gemini, Groq & GitHub SDKs."""
+    if isinstance(exc, GeminiRateLimitError):
+        return True
     text = f"{type(exc).__name__} {exc}".lower()
-    if any(tok in text for tok in ("429", "resourceexhausted", "resource_exhausted", "rate limit", "ratelimit", "too many requests", "quota")):
+    if any(
+        tok in text
+        for tok in (
+            "429",
+            "resourceexhausted",
+            "resource_exhausted",
+            "rate limit",
+            "ratelimit",
+            "too many requests",
+            "quota",
+            "high demand",
+            "overloaded",
+        )
+    ):
         return True
     status_code = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
     return status_code in (429, 503)
@@ -563,3 +578,151 @@ def check_and_record_webhook_delivery(
             oldest_key = next(iter(_REPLAY_CACHE))
             _REPLAY_CACHE.pop(oldest_key, None)
         _REPLAY_CACHE[cache_key] = now
+
+
+_BACKGROUND_JOBS: Dict[str, Dict[str, Any]] = {}
+_ACTIVE_JOB_KEYS: Dict[Tuple[str, str], str] = {}
+_MAX_BACKGROUND_JOBS = 200
+
+
+def _copy_job(job: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "job_id": job["job_id"],
+        "kind": job["kind"],
+        "ticket_id": job["ticket_id"],
+        "status": job["status"],
+        "operator": job["operator"],
+        "created_at": job["created_at"],
+        "started_at": job["started_at"],
+        "finished_at": job["finished_at"],
+        "result": job["result"],
+        "error": job["error"],
+    }
+
+
+def _prune_completed_jobs_locked() -> None:
+    if len(_BACKGROUND_JOBS) < _MAX_BACKGROUND_JOBS:
+        return
+    removable = [
+        jid for jid, job in _BACKGROUND_JOBS.items()
+        if job.get("status") not in {"queued", "running"}
+    ]
+    for jid in removable[: max(1, len(_BACKGROUND_JOBS) - _MAX_BACKGROUND_JOBS + 1)]:
+        _BACKGROUND_JOBS.pop(jid, None)
+
+
+def submit_background_agent_job(
+    kind: str,
+    ticket_id: str,
+    fn: Callable[[], Dict[str, Any]],
+    *,
+    operator_name: str = "human_operator",
+) -> Tuple[Dict[str, Any], bool]:
+    """
+    Queue an asynchronous Coding Agent or Verification job in a background daemon thread.
+    Deduplicates concurrent queued/running jobs for the same `(kind, ticket_id)` pair.
+    Returns `(job_snapshot, created_new)`.
+    """
+    clean_kind = str(kind or "agent").strip().lower()
+    clean_ticket = str(ticket_id or "").strip()
+    dedupe_key = (clean_kind, clean_ticket)
+
+    with _LOCK:
+        existing_id = _ACTIVE_JOB_KEYS.get(dedupe_key)
+        existing = _BACKGROUND_JOBS.get(existing_id) if existing_id else None
+        if existing and existing.get("status") in {"queued", "running"}:
+            return _copy_job(existing), False
+
+        _prune_completed_jobs_locked()
+        job_id = f"job_{uuid.uuid4().hex[:12]}"
+        job: Dict[str, Any] = {
+            "job_id": job_id,
+            "kind": clean_kind,
+            "ticket_id": clean_ticket,
+            "status": "queued",
+            "operator": str(operator_name or "human_operator"),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "started_at": None,
+            "finished_at": None,
+            "result": None,
+            "error": None,
+        }
+        _BACKGROUND_JOBS[job_id] = job
+        _ACTIVE_JOB_KEYS[dedupe_key] = job_id
+        snapshot = _copy_job(job)
+
+    def _worker() -> None:
+        with _LOCK:
+            current = _BACKGROUND_JOBS.get(job_id)
+            if current is not None:
+                current["status"] = "running"
+                current["started_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            outcome = fn()
+            with _LOCK:
+                current = _BACKGROUND_JOBS.get(job_id)
+                if current is not None:
+                    current["status"] = "completed"
+                    current["result"] = outcome
+                    current["finished_at"] = datetime.now(timezone.utc).isoformat()
+        except Exception as exc:
+            logger.error(
+                "Background %s job %s for ticket %s failed: %s",
+                clean_kind,
+                job_id,
+                clean_ticket,
+                redact_secrets(str(exc)),
+                exc_info=True,
+            )
+            with _LOCK:
+                current = _BACKGROUND_JOBS.get(job_id)
+                if current is not None:
+                    current["status"] = "failed"
+                    current["error"] = redact_secrets(str(exc))
+                    current["finished_at"] = datetime.now(timezone.utc).isoformat()
+        finally:
+            with _LOCK:
+                if _ACTIVE_JOB_KEYS.get(dedupe_key) == job_id:
+                    _ACTIVE_JOB_KEYS.pop(dedupe_key, None)
+
+    thread = threading.Thread(target=_worker, name=f"fixdesk-{clean_kind}-{job_id}", daemon=True)
+    thread.start()
+    return snapshot, True
+
+
+def get_background_job(job_id: str) -> Optional[Dict[str, Any]]:
+    """Return a thread-safe snapshot of one background agent job, or None."""
+    clean_id = str(job_id or "").strip()
+    if not clean_id:
+        return None
+    with _LOCK:
+        job = _BACKGROUND_JOBS.get(clean_id)
+        return _copy_job(job) if job is not None else None
+
+
+def list_background_jobs(
+    *,
+    ticket_id: Optional[str] = None,
+    kind: Optional[str] = None,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    """Return recent background agent jobs (most recent first) with optional ticket/kind filters."""
+    clean_ticket = str(ticket_id).strip() if ticket_id else None
+    clean_kind = str(kind).strip().lower() if kind else None
+    bounded = max(1, min(int(limit or 50), 200))
+    with _LOCK:
+        jobs = list(reversed(_BACKGROUND_JOBS.values()))
+        filtered = [
+            _copy_job(j)
+            for j in jobs
+            if (clean_ticket is None or j.get("ticket_id") == clean_ticket)
+            and (clean_kind is None or j.get("kind") == clean_kind)
+        ]
+        return filtered[:bounded]
+
+
+def reset_background_jobs() -> None:
+    """Clear in-memory background job registry (intended for isolated test cleanup)."""
+    with _LOCK:
+        _BACKGROUND_JOBS.clear()
+        _ACTIVE_JOB_KEYS.clear()

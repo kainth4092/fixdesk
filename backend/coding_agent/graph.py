@@ -11,12 +11,14 @@ import json
 import logging
 import os
 import re
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
-from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
+
+from backend.agent.checkpointer import get_checkpointer
 
 from backend.cloud.budget import (
     BudgetExceededError,
@@ -650,7 +652,7 @@ def create_coding_agent_graph(
     workflow.add_edge("commit_and_pr", "report")
     workflow.add_edge("report", END)
 
-    return workflow.compile(checkpointer=checkpointer or MemorySaver())
+    return workflow.compile(checkpointer=checkpointer or get_checkpointer())
 
 
 def run_coding_agent_for_ticket(
@@ -781,9 +783,10 @@ def run_coding_agent_for_ticket(
             "budget_stopped": False,
             "trace": [],
         }
+        run_thread_id = f"coding_{ticket_id}_{uuid.uuid4().hex[:8]}"
         final_state = graph.invoke(
             initial_state,
-            config={"configurable": {"thread_id": f"coding_{ticket_id}"}},
+            config={"configurable": {"thread_id": run_thread_id}},
         )
         result_payload = {
             "ticket_id": ticket_id,

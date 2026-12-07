@@ -51,9 +51,17 @@ TEAMS_ALLOWED_TENANTS=
 TEAMS_ALLOWED_TEAMS=
 TEAMS_ALLOWED_CHANNELS=
 TEAMS_ALLOWED_USERS=
-# Optional alternative: Teams Outgoing Webhook HMAC secret (Base64)
+# Optional alternative: Teams Outgoing Webhook HMAC secret (Base64) + Workflow async reply URL
 TEAMS_WEBHOOK_HMAC_SECRET=
+TEAMS_CHANNEL_WEBHOOK_URL=
+TEAMS_OUTGOING_WAIT_SECONDS=3.5
 ```
+
+### Zero-Azure Async Replies via Teams Workflows (Optional)
+When using an Outgoing Webhook (`TEAMS_WEBHOOK_HMAC_SECRET`) without an Azure Bot, Teams replies synchronously within 5s (FixDesk returns a `PROCESSING` acknowledgement if LLM triage takes >`3.5s`). To also receive delayed async updates (**Coding Agent PR links, Verification results, Human Approve/Reject, Staging Deploy**) in that channel:
+1. In your Teams channel, click **`...` -> Workflows -> "Post to a channel when a webhook request is received"**.
+2. Copy the generated `https://...` Workflow URL into `TEAMS_CHANNEL_WEBHOOK_URL=` in `.env`.
+3. FixDesk validates the HTTPS host (rejecting private/local SSRF targets) and posts sanitized Adaptive Card updates there automatically.
 
 ---
 

@@ -54,6 +54,7 @@ _SECRET_REDACTION_PATTERNS = [
     (re.compile(r"\bAQ\.A[0-9A-Za-z_.-]{15,}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"\bhf_[A-Za-z0-9]{16,}\b"), "[REDACTED_HF_TOKEN]"),
     (re.compile(r"\bgsk_[A-Za-z0-9]{16,}\b"), "[REDACTED_GROQ_KEY]"),
+    (re.compile(r"([?&](?:sig|token|sv)=)[^&\s\"']+", re.IGNORECASE), r"\1[REDACTED_SIG]"),
     (re.compile(r"postgresql(?:\+psycopg2)?://[^\s\"']+", re.IGNORECASE), "[REDACTED_DB_URL]"),
     (re.compile(r"(?i)\b(?:TELEGRAM_BOT_TOKEN|SLACK_BOT_TOKEN|SLACK_APP_TOKEN|IMAP_APP_PASSWORD|GOOGLE_API_KEY|HF_TOKEN|DATABASE_URL|AWS_SECRET_ACCESS_KEY)\s*[:=]\s*\S+"), "[REDACTED_ENV]"),
     (re.compile(r"(?i)(password|app_password|token|secret|api_key)\s*[:=]\s*\S+"), r"\1=[REDACTED]"),
