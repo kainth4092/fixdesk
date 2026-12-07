@@ -71,9 +71,9 @@ export default function ThemeToggle({ showLabel = false, className = "" }) {
       }
     >
       {isDark ? (
-        <Sun className="w-3.5 h-3.5 text-amber-ink" strokeWidth={1.6} />
-      ) : (
         <Moon className="w-3.5 h-3.5 text-route-data-ink" strokeWidth={1.6} />
+      ) : (
+        <Sun className="w-3.5 h-3.5 text-amber-ink" strokeWidth={1.6} />
       )}
       {showLabel && (
         <span className="font-mono text-[11px] uppercase tracking-wider font-medium">
