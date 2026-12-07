@@ -66,8 +66,8 @@ export default function ThemeToggle({ showLabel = false, className = "" }) {
       className={`inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-xs border border-grid bg-raised text-ink hover:border-grid-strong transition-colors cursor-pointer ${className}`}
       title={
         isDark
-          ? "Night Shift active · Switch to Day Paper (D)"
-          : "Day Paper active · Switch to Night Shift (D)"
+          ? "Night Shift active \u00b7 Switch to Day Paper (D)"
+          : "Day Paper active \u00b7 Switch to Night Shift (D)"
       }
     >
       {isDark ? (
@@ -77,7 +77,7 @@ export default function ThemeToggle({ showLabel = false, className = "" }) {
       )}
       {showLabel && (
         <span className="font-mono text-[11px] uppercase tracking-wider font-medium">
-          {isDark ? "Night Shift" : "Day Paper"}
+          {isDark ? "Day Paper" : "Night Shift"}
         </span>
       )}
     </button>
