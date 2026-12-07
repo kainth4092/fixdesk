@@ -53,15 +53,7 @@ export default function ThemeToggle({ showLabel = false, className = "" }) {
     <button
       type="button"
       onClick={toggleTheme}
-      aria-label={
-        showLabel
-          ? isDark
-            ? "Night Shift theme, switch to Day Paper"
-            : "Day Paper theme, switch to Night Shift"
-          : isDark
-          ? "Switch to Day Paper theme"
-          : "Switch to Night Shift theme"
-      }
+      aria-label={isDark ? "Switch to Day Paper theme" : "Switch to Night Shift theme"}
       aria-pressed={isDark}
       className={`inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-xs border border-grid bg-raised text-ink hover:border-grid-strong transition-colors cursor-pointer ${className}`}
       title={
