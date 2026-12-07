@@ -582,6 +582,7 @@ def check_and_record_webhook_delivery(
 
 _BACKGROUND_JOBS: Dict[str, Dict[str, Any]] = {}
 _ACTIVE_JOB_KEYS: Dict[Tuple[str, str], str] = {}
+_JOB_EVENTS: Dict[str, threading.Event] = {}
 _MAX_BACKGROUND_JOBS = 200
 
 
@@ -609,6 +610,7 @@ def _prune_completed_jobs_locked() -> None:
     ]
     for jid in removable[: max(1, len(_BACKGROUND_JOBS) - _MAX_BACKGROUND_JOBS + 1)]:
         _BACKGROUND_JOBS.pop(jid, None)
+        _JOB_EVENTS.pop(jid, None)
 
 
 def submit_background_agent_job(
@@ -649,6 +651,8 @@ def submit_background_agent_job(
         }
         _BACKGROUND_JOBS[job_id] = job
         _ACTIVE_JOB_KEYS[dedupe_key] = job_id
+        done_event = threading.Event()
+        _JOB_EVENTS[job_id] = done_event
         snapshot = _copy_job(job)
 
     def _worker() -> None:
@@ -684,6 +688,7 @@ def submit_background_agent_job(
             with _LOCK:
                 if _ACTIVE_JOB_KEYS.get(dedupe_key) == job_id:
                     _ACTIVE_JOB_KEYS.pop(dedupe_key, None)
+            done_event.set()
 
     thread = threading.Thread(target=_worker, name=f"fixdesk-{clean_kind}-{job_id}", daemon=True)
     thread.start()
@@ -698,6 +703,18 @@ def get_background_job(job_id: str) -> Optional[Dict[str, Any]]:
     with _LOCK:
         job = _BACKGROUND_JOBS.get(clean_id)
         return _copy_job(job) if job is not None else None
+
+
+def await_background_job(job_id: str, timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Block until a queued/running background job finishes (or timeout expires) and return its snapshot."""
+    clean_id = str(job_id or "").strip()
+    if not clean_id:
+        return None
+    with _LOCK:
+        ev = _JOB_EVENTS.get(clean_id)
+    if ev is not None:
+        ev.wait(timeout=timeout)
+    return get_background_job(clean_id)
 
 
 def list_background_jobs(
@@ -726,3 +743,4 @@ def reset_background_jobs() -> None:
     with _LOCK:
         _BACKGROUND_JOBS.clear()
         _ACTIVE_JOB_KEYS.clear()
+        _JOB_EVENTS.clear()

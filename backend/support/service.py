@@ -668,16 +668,36 @@ def ingest_channel_message(
             and final_ticket.get("classification") in ("frontend_bug", "backend_bug", "api_issue")
         ):
             try:
+                from backend.hardening import await_background_job, submit_background_agent_job
                 from project_init.config import get_project_config
 
                 proj_cfg = get_project_config(final_ticket.get("target_project") or "fixdesk")
                 if proj_cfg.is_allowed_repo:
-                    out = trigger_coding_agent_for_ticket(
+                    def _run_auto_coding():
+                        res = trigger_coding_agent_for_ticket(
+                            ticket_id,
+                            operator_name="auto_triage",
+                            run_verification=True,
+                            channel_adapter=resolved_adapter if (notify_on_channel and is_external) else None,
+                        )
+                        run_data = res.get("coding_agent_run") or {}
+                        return {
+                            "status": run_data.get("status", "SUCCESS"),
+                            "coding_agent_run": run_data,
+                            "verification_report": res.get("verification_report"),
+                            "ticket": res.get("ticket"),
+                        }
+
+                    auto_job, _ = submit_background_agent_job(
+                        "coding_agent",
                         ticket_id,
+                        _run_auto_coding,
                         operator_name="auto_triage",
-                        run_verification=True,
-                        channel_adapter=resolved_adapter if (notify_on_channel and is_external) else None,
                     )
+                    finished = await_background_job(auto_job["job_id"])
+                    if finished and finished.get("status") == "failed":
+                        raise RuntimeError(finished.get("error") or "Auto-triage coding agent failed.")
+                    out = (finished or {}).get("result") or {}
                     final_ticket = out.get("ticket") or get_support_ticket(ticket_id) or final_ticket
                     coding_verified_replied = bool(out.get("verification_report"))
             except Exception as exc:
