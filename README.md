@@ -134,16 +134,6 @@ The platform includes an enterprise **Support Desk** capable of receiving proble
 - `POST /support/tickets/{ticket_id}/approve`: Validates approval token, applies fix to production, logs to `audit_log`, and notifies client.
 - `POST /support/tickets/{ticket_id}/reject`: Declines proposed remediation with operator reasoning.
 
-### Simulating Client Problem Messages
-Run the automated multi-channel simulator:
-```bash
-python scripts/simulate_messages.py
-```
-This dispatches three realistic client issues:
-1. **[Slack] Data Issue**: Inconsistent `Item_Fat_Content` labels (`LF` and `Low Fat`).
-2. **[Teams] Code Bug**: Inverted discount calculation in `demo_target/discount_calculator.py`.
-3. **[Webhook] Question**: Perishable return policy inquiry.
-
 ---
 
 ### Project Init (Secret-Safe Codebase RAG)

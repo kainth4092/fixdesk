@@ -198,7 +198,7 @@ Run the autonomous Coding Agent locally on your laptop (never on `< 1 GB` RAM EC
 1. Ensure your local `fixdesk` working checkout is clean (`git status --porcelain` empty — the agent refuses dirty checkouts).
 2. Add a fine-grained `GITHUB_TOKEN` scoped **only** to `kainth4092/fixdesk` (`Contents: Read and write`, `Pull requests: Read and write`, **zero Administration**) plus `GITHUB_ALLOWED_REPO=kainth4092/fixdesk` to your laptop `.env`. *(Update local git remote if needed: `git remote set-url origin https://github.com/kainth4092/fixdesk.git`.)*
 3. Index the repo (`./.venv/bin/python3 -m project_init index fixdesk`), then send a bug ticket via Telegram or `+ Simulate Client` (Target Project: `fixdesk`) or click **Run Coding Agent** in `02 Support` -> Ticket Detail.
-4. Inspect the isolated `fix/<ticket-id>-...` temporary worktree run, test-first baseline failure, final test pass, diff, tool audit log, daily AI budget guard, and PR link (`main` stays untouched and PR is never auto-merged). See [PHASE3_DESIGN.md](PHASE3_DESIGN.md).
+4. Inspect the isolated `fix/<ticket-id>-...` temporary worktree run, test-first baseline failure, final test pass, diff, tool audit log, daily AI budget guard, and PR link (`main` stays untouched and PR is never auto-merged).
 
 ---
 

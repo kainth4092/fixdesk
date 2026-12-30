@@ -286,7 +286,7 @@ sequenceDiagram
 
 ## 7. Project Init (Codebase RAG) Architecture
 
-See [PHASE1_DESIGN.md](PHASE1_DESIGN.md) for the complete schema, AST chunking pipeline, incremental git-diff + content-hash tracker, defense-in-depth secret exclusion rules, hybrid pgvector HNSW + `tsvector` retrieval, read-only MCP tools (`list_projects`, `search_code`, `get_file_outline`, `find_symbol`), and FastAPI `/projects/*` endpoints stored cleanly inside the isolated `code_rag` PostgreSQL schema.
+Covers the `code_rag` PostgreSQL schema, AST chunking pipeline, incremental git-diff + content-hash tracker, defense-in-depth secret exclusion rules, hybrid pgvector HNSW + `tsvector` retrieval, read-only MCP tools (`list_projects`, `search_code`, `get_file_outline`, `find_symbol`), and FastAPI `/projects/*` endpoints.
 
 ---
 
@@ -310,7 +310,7 @@ Fixdesk separates laptop application runtime (Next.js, FastAPI, LangGraph, MCP, 
 
 ## 9. Phase 3 Autonomous Coding Agent (`backend/coding_agent/`)
 
-See [PHASE3_DESIGN.md](PHASE3_DESIGN.md) for the complete LangGraph workflow diagram (`Plan -> Retrieve -> TestFirst -> Edit -> Test (<= 2 retries) -> Commit -> Open PR -> Report`), `MemorySaver` checkpointer, isolated temporary git worktrees (`fix/<ticket-id>-<slug>`), allowlisted toolbelt (zero shell access), protected-file/change-limit policies, fine-grained single-repo `GITHUB_TOKEN` scope verification, and `backend/cloud/budget.py` daily cap enforcement.
+Runs the LangGraph workflow (`Plan -> Retrieve -> TestFirst -> Edit -> Test (<= 2 retries) -> Commit -> Open PR -> Report`) with `MemorySaver` checkpointing, isolated temporary git worktrees (`fix/<ticket-id>-<slug>`), allowlisted toolbelt (zero shell access), protected-file/change-limit policies, fine-grained single-repo `GITHUB_TOKEN` scope verification, and `backend/cloud/budget.py` daily cap enforcement.
 
 ---
 
